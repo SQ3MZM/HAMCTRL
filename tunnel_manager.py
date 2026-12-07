@@ -105,6 +105,35 @@ def save_cfg(cfg: dict):
         print(f"[tunnel] Config write error: {e}")
 
 
+def _cert_days_left(path):
+    """Days until the certificate in this PEM file expires (negative =
+    already expired), or None if it can't be read."""
+    try:
+        from cryptography import x509 as _x509
+        import datetime as _dt
+        c = _x509.load_pem_x509_certificate(open(path, "rb").read())
+        return (c.not_valid_after_utc - _dt.datetime.now(_dt.timezone.utc)).total_seconds() / 86400
+    except Exception:
+        return None
+
+
+def _cert_still_good(path, min_days: float = 30) -> bool:
+    """An existing certificate is reused only while it has at least
+    `min_days` left. FIX (2026-12-07, live: sp3gskremote expired and "no
+    renewal helps"): _get_letsencrypt_cert returned ANY existing file
+    without looking at its dates, so every renewal attempt - the startup
+    check, the admin shortcut, the scheduled task - handed back the same
+    old certificate and never ran win-acme at all. An unreadable file
+    counts as good (old behaviour) rather than triggering a renewal loop."""
+    d = _cert_days_left(path)
+    if d is None:
+        return True
+    if d < min_days:
+        print(f"[tunnel] cert {path} has {d:.0f} days left - renewing", flush=True)
+        return False
+    return True
+
+
 _DUCK_DOMAIN_RE = re.compile(r"^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$")
 _DUCK_TOKEN_RE = re.compile(r"^[0-9a-fA-F-]{8,64}$")
 
@@ -533,13 +562,13 @@ class TunnelManager:
         ]:
             cp = base / "fullchain.pem"
             kp = base / "privkey.pem"
-            if _safe_exists(cp) and _safe_exists(kp):
+            if _safe_exists(cp) and _safe_exists(kp) and _cert_still_good(cp):
                 print(f"[tunnel] Found cert: {cp}", flush=True)
                 return str(cp), str(kp)
         _pem_dir = _DATA / "letsencrypt" / "pem"
         _wacs_cp = _pem_dir / f"{fqdn}-chain.pem"
         _wacs_kp = _pem_dir / f"{fqdn}-key.pem"
-        if _safe_exists(_wacs_cp) and _safe_exists(_wacs_kp):
+        if _safe_exists(_wacs_cp) and _safe_exists(_wacs_kp) and _cert_still_good(_wacs_cp):
             print(f"[tunnel] Found cert: {_wacs_cp}", flush=True)
             return str(_wacs_cp), str(_wacs_kp)
 
@@ -556,6 +585,11 @@ class TunnelManager:
             except Exception:
                 _is_admin = 0
             if not _is_admin:
+                # Shown in the UI by gen_cert_task (the "generate" button on
+                # a server that - correctly - runs without admin rights).
+                self._last_cert_error = (
+                    "Odnowienie certyfikatu wymaga uprawnien administratora. Uruchom skrot "
+                    "'Wygeneruj certyfikat (jako admin)' z menu Start, potem zrestartuj serwer.")
                 print("[tunnel] No Let's Encrypt cert and no admin rights "
                       "- using self-signed. To get a real certificate, "
                       "run the 'Generate certificate (as admin)' shortcut from the Start menu.",

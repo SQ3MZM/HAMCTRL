@@ -35,6 +35,14 @@ def _writable_data_dir() -> "Path":
     This lets the same EXE work both as a portable app (data alongside it)
     and as an install in Program Files (data in APPDATA).
     """
+    # Explicit data directory (launcher's --data <dir>, 2026-12-07). The
+    # scheduled certificate-renewal task runs as SYSTEM, whose %APPDATA% is
+    # the SYSTEM profile - without this it looked for the config there,
+    # found no DuckDNS domain and did nothing, every time.
+    _forced = os.environ.get("HAMCTRL_DATA", "").strip().strip('"')
+    if _forced and Path(_forced).is_dir():
+        return Path(_forced)
+
     if not _is_frozen():
         return Path(__file__).parent
 

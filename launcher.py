@@ -233,10 +233,13 @@ def _gen_cert():
                   flush=True)
             try:
                 import ctypes
+                # Keep an explicit --data <dir> across the elevation.
+                _data = os.environ.get("HAMCTRL_DATA", "")
+                _extra = f' --data "{_data}"' if _data else ""
                 if getattr(sys, "frozen", False):
-                    _exe, _params = sys.executable, "--gen-cert"
+                    _exe, _params = sys.executable, "--gen-cert" + _extra
                 else:
-                    _exe, _params = sys.executable, f'"{os.path.abspath(sys.argv[0])}" --gen-cert'
+                    _exe, _params = sys.executable, f'"{os.path.abspath(sys.argv[0])}" --gen-cert' + _extra
                 # ShellExecute with "runas" = UAC prompt; relaunches as admin
                 _rc = ctypes.windll.shell32.ShellExecuteW(
                     None, "runas", _exe, _params, None, 1)
@@ -288,6 +291,14 @@ def _gen_cert():
 
 
 def main():
+    # --data <dir>: use this data directory (must be handled BEFORE anything
+    # imports config). Used by the scheduled cert-renewal task, which runs
+    # as SYSTEM and would otherwise look in SYSTEM's own %APPDATA%.
+    if "--data" in sys.argv:
+        _i = sys.argv.index("--data")
+        if _i + 1 < len(sys.argv):
+            os.environ["HAMCTRL_DATA"] = sys.argv[_i + 1]
+
     # Emergency admin password reset: HAM-RADIO-CTRL.exe --reset-admin
     if "--reset-admin" in sys.argv:
         code = _reset_admin()

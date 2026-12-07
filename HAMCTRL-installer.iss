@@ -97,12 +97,18 @@ Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall add rule name=""H
 ; dziala niezaleznie od sciezki pliku. Port 9444 to polaczenie wychodzace do
 ; Pythona - nie wymaga reguly wejsciowej.
 Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall add rule name=""HAM RADIO CTRL Audio"" dir=in action=allow protocol=TCP localport=9401,9443 enable=yes profile=any"; Flags: runhidden waituntilterminated; StatusMsg: "Konfiguracja zapory (audio)..."
-; Zadanie w Harmonogramie: automatyczne odnawianie certyfikatu Let's Encrypt
-; co 60 dni (cert wazny 90 dni - odnawiamy z zapasem). Uruchamia --gen-cert
+; Zadanie w Harmonogramie: automatyczne odnawianie certyfikatu Let's Encrypt.
+; POPRAWKA 2026-12-07 (na zywo: certyfikat sp3gskremote wygasl, zadanie nigdy
+; go nie odnowilo): (1) zadanie dziala jako SYSTEM, ktorego %APPDATA% to profil
+; systemowy - bez --data nie widzialo konfiguracji DuckDNS i konczylo od razu;
+; teraz dostaje folder danych uzytkownika, ktory instalowal. (2) uruchamiane
+; CO TYDZIEN zamiast co 60 dni - --gen-cert samo sprawdza date i odnawia
+; dopiero gdy zostalo mniej niz 30 dni, wiec cotygodniowy start nic nie kosztuje,
+; a jedno nieudane podejscie nie oznacza juz wygasniecia. Uruchamia --gen-cert
 ; z najwyzszymi uprawnieniami (win-acme wymaga admina), w tle. Serwer sam
 ; podchwyci nowy cert przez hot-reload (bez restartu). PELNA bezobslugowosc.
 ; Uruchamiane tylko jesli user wybral zadanie autocert (domyslnie tak).
-Filename: "{sys}\schtasks.exe"; Parameters: "/Create /TN ""HAMCTRL Cert Renewal"" /TR ""\""{app}\{#AppExeName}\"" --gen-cert"" /SC DAILY /MO 60 /RL HIGHEST /F /RU SYSTEM"; Flags: runhidden waituntilterminated; StatusMsg: "Konfiguracja auto-odnawiania certyfikatu..."; Tasks: autocert
+Filename: "{sys}\schtasks.exe"; Parameters: "/Create /TN ""HAMCTRL Cert Renewal"" /TR ""\""{app}\{#AppExeName}\"" --gen-cert --data \""{userappdata}\HAMCTRL\"""" /SC WEEKLY /RL HIGHEST /F /RU SYSTEM"; Flags: runhidden waituntilterminated; StatusMsg: "Konfiguracja auto-odnawiania certyfikatu..."; Tasks: autocert
 ; Auto-uruchomienie po instalacji USUNIETE celowo. Powodowalo blad 740
 ; (niezgodnosc kontekstu elevacji: instalator dziala jako admin, aplikacja
 ; jako asInvoker). Na roznych maszynach klubowych bylo zawodne. User uruchamia
