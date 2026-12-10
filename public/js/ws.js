@@ -1370,13 +1370,22 @@ async function _onRxOffer(msg) {
 // how to render, rather than inventing a second display path.
 function _startRxStatsPoll() {
   _stopRxStatsPoll();
+  // Both stats counters are totals since the connection started - the badge
+  // needs the delay over the LAST second, not the average since page load
+  // (which kept showing the start-up delay long after it was gone).
+  let prevDelay = 0, prevCount = 0;
   _rxStatsTimer = setInterval(async () => {
     if (!_rxPc) return;
     try {
       const stats = await _rxPc.getStats();
       stats.forEach((report) => {
         if (report.type === 'inbound-rtp' && report.kind === 'audio' && report.jitterBufferEmittedCount) {
-          _aheadAvg = report.jitterBufferDelay / report.jitterBufferEmittedCount;
+          const dDelay = report.jitterBufferDelay - prevDelay;
+          const dCount = report.jitterBufferEmittedCount - prevCount;
+          prevDelay = report.jitterBufferDelay;
+          prevCount = report.jitterBufferEmittedCount;
+          if (dCount <= 0) return;
+          _aheadAvg = dDelay / dCount;
           _updateAudioLatencyBadge();
         }
       });

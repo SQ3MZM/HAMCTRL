@@ -29,6 +29,10 @@ function _esc(s) {
 }
 
 let canvas = null, gl = null;
+// Fallback when the browser has no WebGL (graphics acceleration off, GPU
+// crashed, blocklisted driver): the same picture drawn on a 2D canvas.
+let ctx2d = null, off2d = null, off2dCtx = null, off2dImg = null;
+let palette2d = null;       // 256 x RGBA
 let fMin = 100, fMax = 3000, nBins = 200;
 const MAX_ROWS = 300;
 
@@ -244,7 +248,7 @@ function _initGL() {
   gl = canvas.getContext('webgl', { antialias: true, preserveDrawingBuffer: false })
     || canvas.getContext('experimental-webgl');
   if (!gl) {
-    console.warn('[wsjtx_scope] WebGL unavailable, scope will not work');
+    console.warn('[wsjtx_scope] WebGL unavailable, using 2D canvas');
     return false;
   }
 
@@ -311,12 +315,68 @@ function _initGL() {
   return true;
 }
 
+function _init2d() {
+  if (gl) return false;     // a canvas that already handed out WebGL can't do 2D
+  ctx2d = canvas.getContext('2d');
+  if (!ctx2d) return false;
+  dataBuf = new Uint8Array(nBins * MAX_ROWS);
+  palette2d = _paletteRGBA();
+  return true;
+}
+
+// Same image as the shader: newest row on top, rows not received yet black,
+// REF/ZERO/GAIN, period line, TX/RX markers.
+function _render2d() {
+  const W = canvas.width, H = canvas.height;
+  if (!off2d || off2d.width !== nBins) {
+    off2d = document.createElement('canvas');
+    off2d.width = nBins; off2d.height = MAX_ROWS;
+    off2dCtx = off2d.getContext('2d');
+    off2dImg = off2dCtx.createImageData(nBins, MAX_ROWS);
+  }
+  const lut = new Uint8Array(256);
+  for (let i = 0; i < 256; i++) {
+    let v = Math.max(0, i / 255 + (paletteRef - 0.15) - paletteZero);
+    v = (v - 0.5) * paletteGain + 0.5;
+    lut[i] = Math.round(Math.max(0, Math.min(1, v)) * 255);
+  }
+  const px = off2dImg.data;
+  px.fill(0);
+  for (let y = 0; y < rowsFilled; y++) {
+    const src = ((writeRow - 1 - y + MAX_ROWS * 2) % MAX_ROWS) * nBins;
+    let o = y * nBins * 4;
+    for (let x = 0; x < nBins; x++, o += 4) {
+      const c = lut[dataBuf[src + x]] * 4;
+      px[o] = palette2d[c]; px[o + 1] = palette2d[c + 1]; px[o + 2] = palette2d[c + 2]; px[o + 3] = 255;
+    }
+  }
+  off2dCtx.putImageData(off2dImg, 0, 0);
+
+  ctx2d.fillStyle = '#000';
+  ctx2d.fillRect(0, 0, W, H);
+  ctx2d.imageSmoothingEnabled = true;
+  ctx2d.drawImage(off2d, 0, 0, W, H);
+
+  if (periodBoundaryRow !== null) {
+    const row = (writeRow - 1 - periodBoundaryRow + MAX_ROWS * 4) % MAX_ROWS;
+    if (row < rowsFilled) {
+      ctx2d.fillStyle = 'rgba(255,255,255,0.55)';
+      ctx2d.fillRect(0, row / MAX_ROWS * H - 0.75, W, 1.5);
+    }
+  }
+  ctx2d.fillStyle = txFrozen ? 'rgb(255,140,0)' : 'rgb(255,69,69)';
+  ctx2d.fillRect(_freqToFrac(txFreqHz) * W - 1.5, 0, 3, H);
+  ctx2d.fillStyle = 'rgb(69,217,84)';
+  ctx2d.fillRect(_freqToFrac(rxFreqHz) * W - 1.5, 0, 3, H);
+}
+
 // Selectable palette (wf_palettes.js) - "default" = PALETTE_STOPS above.
 function _paletteRGBA(name) {
   const n = name || window.WfPalettes?.current() || 'default';
   return window.WfPalettes?.rgba(n) || _buildPaletteRGBA();
 }
 window.WfPalettes?.onChange((name) => {
+  if (ctx2d) { palette2d = _paletteRGBA(name); _requestRender(); return; }
   if (!gl || !paletteTex) return;
   gl.bindTexture(gl.TEXTURE_2D, paletteTex);
   gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 256, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, _paletteRGBA(name));
@@ -343,7 +403,7 @@ function init() {
   if (!canvas) { console.warn('[scope] no canvas'); return; }
 
   // If GL is already initialized — just resize and render
-  if (gl) { _resizeCanvas(); _renderAxis(); _renderCqFlags(); _requestRender(); return; }
+  if (gl || ctx2d) { _resizeCanvas(); _renderAxis(); _renderCqFlags(); _requestRender(); return; }
 
   // init() can now be called more than once (mobile re-triggers it when
   // the FT8 tab becomes visible, since the first attempt at boot happens
@@ -385,7 +445,7 @@ function init() {
       return;
     }
     _resizeCanvas();
-    if (!_initGL()) { console.warn('[scope] _initGL returned false'); return; }
+    if (!_initGL() && !_init2d()) { console.warn('[scope] neither WebGL nor 2D canvas available'); return; }
     _renderAxis();
     _renderCqFlags();
     _requestRender();
@@ -495,7 +555,7 @@ function onWaterfallData(msg) {
     nBins = msg.nBins;
     _reallocDataTextureIfNeeded();
   }
-  if (!Array.isArray(msg.data) || !gl) return;
+  if (!Array.isArray(msg.data) || (!gl && !ctx2d)) return;
 
   // Detect the decode-period boundary (UTC, 15s for FT8 / 7.5s for FT4) —
   // the same "slot number" logic as _windowSlot() in wsjtx.js, so both
@@ -514,8 +574,10 @@ function onWaterfallData(msg) {
 
   const row = new Uint8Array(msg.data);
   dataBuf.set(row.subarray(0, nBins), writeRow * nBins);
-  gl.bindTexture(gl.TEXTURE_2D, dataTex);
-  gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, writeRow, nBins, 1, gl.LUMINANCE, gl.UNSIGNED_BYTE, row);
+  if (gl) {
+    gl.bindTexture(gl.TEXTURE_2D, dataTex);
+    gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, writeRow, nBins, 1, gl.LUMINANCE, gl.UNSIGNED_BYTE, row);
+  }
 
   writeRow = (writeRow + 1) % MAX_ROWS;
   rowsFilled = Math.min(rowsFilled + 1, MAX_ROWS);
@@ -683,6 +745,7 @@ function _freqToFrac(freqHz) {
 }
 
 function _render() {
+  if (ctx2d && canvas) { _render2d(); return; }
   if (!gl || !canvas) return;
   gl.useProgram(prog);
 

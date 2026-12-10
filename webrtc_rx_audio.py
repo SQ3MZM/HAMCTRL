@@ -84,6 +84,15 @@ class _RxAudioTrack(MediaStreamTrack):
         # just becomes a small silent gap, not a source of constant jitter.
         try:
             import av
+            if self._recv_count == 0:
+                # FIX (2026-12-10): the queue is subscribed when the offer is
+                # created, but aiortc only calls recv() once ICE+DTLS are up
+                # seconds later. By then the queue holds up to 1 s of OLD
+                # audio, which used to go out in one burst - the browser's
+                # jitter buffer swelled to 500-900 ms and needed several
+                # seconds to shrink after every page load. Start live instead.
+                while not self._queue.empty():
+                    self._queue.get_nowait()
             pcm = await self._queue.get()
             frame = av.AudioFrame(format="s16", layout="mono", samples=len(pcm) // 2)
             frame.planes[0].update(pcm)

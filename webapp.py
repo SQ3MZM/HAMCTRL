@@ -97,14 +97,14 @@ def _cache_static_file(fpath, mime: str) -> tuple:
 # nearly every commit, this one only on an actual release. Keep this in sync
 # with VERSION (repo root) and #define AppVersion in HAMCTRL-installer.iss -
 # all three are bumped together at release time, not per-commit.
-SERVER_VERSION = "2.0.18"
+SERVER_VERSION = "2.0.19"
 
 # Internal per-commit diagnostic marker (see the comment above). Defined
 # once here and printed both at server startup (server.py::amain, so it's
 # visible without needing to transmit anything first) and at first FT8/FT4
 # TX encode below - the two used to be out of sync (only the TX-time print
 # existed despite the comment above claiming "printed at startup").
-BUILD_MARKER = "BUILD-2026-12-07-CERT-RENEWAL-FIX"
+BUILD_MARKER = "BUILD-2026-12-10-V2.0.19"
 
 # ── Update check ──────────────────────────────────────────────────────────────
 # HAMCTRL checks GitHub Releases for a newer version and shows the admin a
