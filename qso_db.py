@@ -46,7 +46,7 @@ def _db_path() -> Path:
 # ── Schema ────────────────────────────────────────────────────────────────────
 _SCHEMA = """
 PRAGMA journal_mode = WAL;
-PRAGMA synchronous  = NORMAL;
+PRAGMA synchronous  = FULL;
 
 CREATE TABLE IF NOT EXISTS qso (
     id              TEXT PRIMARY KEY,
@@ -95,6 +95,17 @@ CREATE TABLE IF NOT EXISTS qso (
     wwff_ref        TEXT DEFAULT ''
 );
 
+-- Uploads to Cloudlog / ClubLog still to be done (see webapp._upload_tick)
+CREATE TABLE IF NOT EXISTS qso_upload (
+    qso_id    TEXT NOT NULL,
+    service   TEXT NOT NULL,
+    user_id   TEXT NOT NULL,
+    created   REAL NOT NULL,
+    tries     INTEGER DEFAULT 0,
+    next_try  REAL DEFAULT 0,
+    PRIMARY KEY (qso_id, service)
+);
+
 CREATE INDEX IF NOT EXISTS idx_qso_user      ON qso(user_id);
 CREATE INDEX IF NOT EXISTS idx_qso_user_date ON qso(user_id, qso_date);
 CREATE INDEX IF NOT EXISTS idx_qso_user_call ON qso(user_id, call);
@@ -111,6 +122,18 @@ import threading as _threading
 # two threads could write at the same time. SQLite serializes internally,
 # but an explicit lock eliminates races at the cursor/transaction level.
 _conn_lock = _threading.RLock()
+
+
+def _locked(f):
+    """All calls share one connection between threads; without the lock two at a
+    time could fail or come back EMPTY (seen at page start)."""
+    import functools
+    @functools.wraps(f)
+    def w(*args, **kw):
+        with _conn_lock:
+            return f(*args, **kw)
+    return w
+
 
 
 def _get_conn() -> sqlite3.Connection:
@@ -132,7 +155,8 @@ def _get_conn() -> sqlite3.Connection:
             # + resilience against corruption on crash.
             try:
                 _conn.execute("PRAGMA journal_mode=WAL")
-                _conn.execute("PRAGMA synchronous=NORMAL")
+                # FULL: every saved QSO is on the disk before we go on (power cut)
+                _conn.execute("PRAGMA synchronous=FULL")
                 _conn.execute("PRAGMA busy_timeout=10000")
             except Exception as e:
                 print(f"[qso_db] PRAGMA error: {e}", flush=True)
@@ -330,6 +354,7 @@ def _normalize_freq_mhz(freq) -> str:
     return f"{v:.6f}".rstrip("0").rstrip(".")
 
 
+@_locked
 def add_qso(user_id: str, data: dict) -> dict:
     """Add a QSO to the database. Returns the saved QSO with its id."""
     globals().pop("_WORKED_CACHE", None)   # new QSO — invalidate the worked-calls cache
@@ -449,6 +474,107 @@ def add_qso(user_id: str, data: dict) -> dict:
     return dict(row)
 
 
+# ── Rescue: a QSO that could not be written to the database ──────────────────
+def _rescue_path() -> Path:
+    return _db_path().with_name("qso_rescue.jsonl")
+
+
+def rescue_qso(user_id: str, data: dict) -> None:
+    """Keep the contact in a plain text file; rescue_import() puts it in the
+    log as soon as the database works again."""
+    import json, os
+    with _conn_lock, open(_rescue_path(), "a", encoding="utf-8") as f:
+        f.write(json.dumps({**data, "user_id": user_id}, ensure_ascii=False) + "\n")
+        f.flush()
+        os.fsync(f.fileno())
+
+
+@_locked
+def rescue_import() -> int:
+    """Returns how many contacts came back. The file is kept (renamed)."""
+    import json, time
+    p = _rescue_path()
+    if not p.exists():
+        return 0
+    n = 0
+    for line in p.read_text(encoding="utf-8").splitlines():
+        try:
+            d = json.loads(line)
+        except ValueError:
+            continue                       # cut-off last line
+        try:
+            add_qso(d.pop("user_id"), d)   # raises when the database still fails
+        except (ValueError, KeyError) as e:
+            print(f"[qso_db] rescue: skipped a bad record: {e}", flush=True)
+            continue
+        n += 1
+    p.rename(p.with_name(f"qso_rescue-{time.strftime('%Y%m%d-%H%M%S')}.jsonl"))
+    return n
+
+
+# ── Upload queue (Cloudlog / ClubLog) ─────────────────────────────────────────
+UPLOAD_HELD = 9e12      # next_try of uploads waiting for the user to fix the login
+
+
+@_locked
+def upload_add(user_id: str, qso_id: str, service: str, now: float) -> None:
+    conn = _get_conn()
+    held = conn.execute("SELECT 1 FROM qso_upload WHERE user_id=? AND service=? AND next_try>=?",
+                        (user_id, service, UPLOAD_HELD)).fetchone()
+    conn.execute("INSERT OR IGNORE INTO qso_upload (qso_id, service, user_id, created, next_try) "
+                 "VALUES (?,?,?,?,?)", (qso_id, service, user_id, now, UPLOAD_HELD if held else 0))
+    conn.commit()
+
+
+@_locked
+def upload_due(now: float) -> list:
+    return [dict(r) for r in _get_conn().execute(
+        "SELECT * FROM qso_upload WHERE next_try<=? ORDER BY tries, created LIMIT 200", (now,)).fetchall()]
+
+
+@_locked
+def upload_done(row: dict, sent: bool = True) -> None:
+    conn = _get_conn()
+    conn.execute("DELETE FROM qso_upload WHERE qso_id=? AND service=?", (row["qso_id"], row["service"]))
+    if sent:       # the service works again - the rest needn't wait any longer
+        conn.execute("UPDATE qso_upload SET next_try=0 WHERE user_id=? AND service=? AND next_try<?",
+                     (row["user_id"], row["service"], UPLOAD_HELD))
+    conn.commit()
+
+
+@_locked
+def upload_later(row: dict, next_try: float) -> None:
+    """Try this one again later - and don't bother the same service with the
+    operator's other waiting contacts before that."""
+    conn = _get_conn()
+    conn.execute("UPDATE qso_upload SET tries=tries+1 WHERE qso_id=? AND service=?",
+                 (row["qso_id"], row["service"]))
+    conn.execute("UPDATE qso_upload SET next_try=? WHERE user_id=? AND service=? AND next_try<?",
+                 (next_try, row["user_id"], row["service"], next_try))
+    conn.commit()
+
+
+@_locked
+def upload_release(user_id: str, service: str) -> None:
+    """The user saved the login data again - send everything that waits."""
+    conn = _get_conn()
+    conn.execute("UPDATE qso_upload SET next_try=0, tries=0 WHERE user_id=? AND service=?",
+                 (user_id, service))
+    conn.commit()
+
+
+@_locked
+def close() -> None:
+    """Clean shutdown: merge the WAL into qso.db and close it."""
+    global _conn
+    if _conn is not None:
+        _conn.commit()
+        _conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        _conn.close()
+        _conn = None
+
+
+@_locked
 def get_qso(user_id: str, qso_id: str, is_admin: bool = False) -> dict | None:
     """Fetch a single QSO."""
     conn = _get_conn()
@@ -460,6 +586,7 @@ def get_qso(user_id: str, qso_id: str, is_admin: bool = False) -> dict | None:
     return dict(row) if row else None
 
 
+@_locked
 def update_qso(user_id: str, qso_id: str, data: dict, is_admin: bool = False) -> bool:
     """Update a QSO. Returns True if it was found and updated."""
     conn  = _get_conn()
@@ -511,6 +638,7 @@ def delete_all(user_id: str) -> int:
         cur = conn.execute("DELETE FROM qso WHERE user_id=?", (user_id,))
         return cur.rowcount
 
+@_locked
 def delete_qso(user_id: str, qso_id: str, is_admin: bool = False) -> bool:
     """Delete a QSO. Returns True if it was deleted."""
     conn = _get_conn()
@@ -523,6 +651,7 @@ def delete_qso(user_id: str, qso_id: str, is_admin: bool = False) -> bool:
     return cur.rowcount > 0
 
 
+@_locked
 def worked_before(user_id: str, call: str, band: str = None, mode: str = None) -> dict:
     """Check whether the given call (optionally band/mode) has already been
     worked by THIS USER, in THEIR OWN log. Returns:
@@ -580,6 +709,106 @@ def worked_before(user_id: str, call: str, band: str = None, mode: str = None) -
     }
 
 
+def _filter_where(user_id, is_admin, filter_uid, _get):
+    """WHERE parts shared by the log list and the statistics."""
+    where  = []
+    params = []
+
+    if not is_admin:
+        where.append("user_id=?")
+        params.append(user_id)
+    elif filter_uid:
+        where.append("user_id=?")
+        params.append(str(filter_uid))
+
+    if _get("from"):
+        where.append("qso_date >= ?")
+        params.append(str(_get("from")).replace("-", ""))
+
+    if _get("to"):
+        where.append("qso_date <= ?")
+        params.append(str(_get("to")).replace("-", ""))
+
+    if _get("call"):
+        where.append("call LIKE ?")
+        params.append(f"%{str(_get('call')).upper()}%")
+
+    if _get("band"):
+        where.append("band=?")
+        params.append(str(_get("band")))
+
+    if _get("mode"):
+        where.append("mode=?")
+        params.append(str(_get("mode")))
+    return where, params
+
+
+def _grid_latlon(g):
+    """Middle of a 4- or 6-character locator, or None."""
+    g = (g or "").strip().upper()
+    if len(g) < 4 or not ("A" <= g[0] <= "R" and "A" <= g[1] <= "R" and g[2:4].isdigit()):
+        return None
+    lon = (ord(g[0]) - 65) * 20 - 180 + int(g[2]) * 2
+    lat = (ord(g[1]) - 65) * 10 - 90 + int(g[3])
+    if len(g) >= 6 and "A" <= g[4] <= "X" and "A" <= g[5] <= "X":
+        return lat + (ord(g[5]) - 64.5) / 24, lon + (ord(g[4]) - 64.5) / 12
+    return lat + 0.5, lon + 1.0
+
+
+def stats(user_id: str, is_admin: bool = False, filter_uid: str = None,
+          my_grid: str = "", **filters) -> dict:
+    """Numbers for the STATYSTYKI window: totals, per month/band/mode, unique
+    (call, band) pairs with counts and the farthest contact. Countries are
+    resolved in the browser (newones.js)."""
+    import datetime, math
+    from collections import Counter
+    where, params = _filter_where(user_id, is_admin, filter_uid, filters.get)
+    sql = "SELECT call, band, mode, qso_date, gridsquare, my_gridsquare FROM qso"
+    if where:
+        sql += " WHERE " + " AND ".join(where)
+    with _conn_lock:
+        rows = _get_conn().execute(sql, params).fetchall()
+    months, bands, modes, calls = Counter(), Counter(), Counter(), Counter()
+    dists, best = {}, None
+    dates = []
+    for call, band, mode, date, grid, mine in rows:
+        call, band = (call or "").upper(), (band or "").upper()
+        date = (date or "").replace("-", "")
+        months[date[:6]] += 1; bands[band] += 1
+        modes[(mode or "").upper()] += 1; calls[(call, band)] += 1
+        if len(date) == 8:
+            dates.append(date)
+        key = ((grid or "").upper(), (mine or my_grid or "").upper())
+        if key not in dists:
+            a, b = _grid_latlon(key[0]), _grid_latlon(key[1])
+            km = None
+            # RR73 looks like a locator but is the FT8 sign-off
+            if a and b and not key[0].startswith("RR73"):
+                la, lo, lb, lp = map(math.radians, (*a, *b))
+                h = math.sin((lb - la) / 2) ** 2 + math.cos(la) * math.cos(lb) * math.sin((lp - lo) / 2) ** 2
+                km = round(12742 * math.asin(min(1.0, math.sqrt(h))))
+            dists[key] = km
+        km = dists[key]
+        if km is not None and (best is None or km > best["km"]):
+            best = {"km": km, "call": call, "band": band, "grid": key[0]}
+    end = max(dates) if dates else datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%d")
+    if not filters.get("to"):
+        end = max(end, datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%d"))
+    n = int(end[:4]) * 12 + int(end[4:6]) - 1
+    last12 = [f"{m // 12}{m % 12 + 1:02d}" for m in range(n - 11, n + 1)]
+    fmt = lambda d: f"{d[:4]}-{d[4:6]}-{d[6:]}" if d else ""
+    return {
+        "total": len(rows),
+        "first": fmt(min(dates) if dates else ""), "last": fmt(max(dates) if dates else ""),
+        "months": [[f"{m[:4]}-{m[4:]}", months[m]] for m in last12],
+        "bands": [list(x) for x in bands.items()],
+        "modes": [list(x) for x in modes.most_common(10)],
+        "calls": [[c, b, k] for (c, b), k in calls.items()],
+        "farthest": best,
+    }
+
+
+@_locked
 def list_qsos(user_id: str, is_admin: bool = False, filter_uid: str = None,
               unbounded: bool = False, **filters) -> dict:
     """
@@ -626,35 +855,7 @@ def list_qsos(user_id: str, is_admin: bool = False, filter_uid: str = None,
     if sort not in _SORT_COLS:
         sort = "qso_date"
 
-    where  = []
-    params = []
-
-    if not is_admin:
-        where.append("user_id=?")
-        params.append(user_id)
-    elif filter_uid:
-        where.append("user_id=?")
-        params.append(str(filter_uid))
-
-    if _get("from"):
-        where.append("qso_date >= ?")
-        params.append(str(_get("from")).replace("-", ""))
-
-    if _get("to"):
-        where.append("qso_date <= ?")
-        params.append(str(_get("to")).replace("-", ""))
-
-    if _get("call"):
-        where.append("call LIKE ?")
-        params.append(f"%{str(_get('call')).upper()}%")
-
-    if _get("band"):
-        where.append("band=?")
-        params.append(str(_get("band")))
-
-    if _get("mode"):
-        where.append("mode=?")
-        params.append(str(_get("mode")))
+    where, params = _filter_where(user_id, is_admin, filter_uid, _get)
 
     # Filter by specific IDs — for exporting SELECTED QSOs. Comma-separated
     # id list. Takes priority: when given, the other filters still narrow
@@ -689,6 +890,7 @@ def list_qsos(user_id: str, is_admin: bool = False, filter_uid: str = None,
 
 
 # ── Export ────────────────────────────────────────────────────────────────────
+@_locked
 def worked_calls(user_id: str, is_admin: bool = False,
                  filter_uid: str = None) -> list:
     """Returns the list of UNIQUE calls from the log (to mark 'worked'

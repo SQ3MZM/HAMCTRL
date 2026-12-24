@@ -914,7 +914,7 @@ window.QSOLog = {
   load, sort, clearFilters, quickLog, updateRstDefaults, importADIF, selectAll, deleteSelected, deleteAll,
   prevPage, nextPage,
   openNew, openEdit, closeModal, saveQSO, deleteQSO, toggleSatFields, autoFillCountry, lookupCall,
-  exportADI, exportCSV,
+  exportADI, exportCSV, getFilters: _getFilters,
   loadAdminUsers: _loadAdminUsers,
   checkWorkedBefore,
   checkQuickLogWorkedBefore,

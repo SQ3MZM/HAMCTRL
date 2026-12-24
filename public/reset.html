@@ -3,7 +3,7 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>Ham Radio Control — Reset hasła</title>
+<title id="t-title">Ham Radio Control — Reset hasła</title>
 <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/tabler-icons/2.47.0/iconfont/tabler-icons.min.css">
 <style>
 :root {
@@ -51,56 +51,95 @@ h2 { font-size: 16px; color: var(--text); letter-spacing: 2px; margin-bottom: 8p
 .link { font-size: 10px; color: var(--dim); margin-top: 20px; }
 .link a { color: var(--green); text-decoration: none; }
 .link a:hover { text-decoration: underline; }
+.lang { position: fixed; top: 16px; right: 16px; background: none; border: 1px solid var(--border2); border-radius: 4px;
+        color: var(--dim); font-family: var(--mono); font-size: 11px; padding: 6px 12px; cursor: pointer; }
 </style>
 </head>
 <body>
+<button type="button" class="lang" id="lang-btn" onclick="_setLang(_lang === 'pl' ? 'en' : 'pl', true)">PL</button>
 <div class="card">
   <div class="logo">HAM RADIO <span class="logo-accent">CTRL</span></div>
 
   <!-- KROK 1: prośba o reset (gdy brak tokenu w URL) -->
   <div id="step-request">
-    <h2>RESET HASŁA</h2>
-    <div class="sub">Wpisz swój email lub nazwę użytkownika.<br>Wyślemy link resetujący ważny przez 1 godzinę.</div>
+    <h2 data-t="reqH">RESET HASŁA</h2>
+    <div class="sub" data-t="reqSub">Wpisz swój email lub nazwę użytkownika.<br>Wyślemy link resetujący ważny przez 1 godzinę.</div>
     <div class="field">
-      <label>EMAIL LUB NAZWA UŻYTKOWNIKA</label>
-      <input type="text" id="req-email" placeholder="twoj@email.com" autocomplete="email"
+      <label data-t="reqLbl">EMAIL LUB NAZWA UŻYTKOWNIKA</label>
+      <input type="text" id="req-email" placeholder="name@example.com" autocomplete="email"
              onkeydown="if(event.key==='Enter') sendRequest()">
     </div>
-    <button class="btn" id="req-btn" onclick="sendRequest()">WYŚLIJ LINK RESETUJĄCY</button>
+    <button class="btn" id="req-btn" data-t="reqBtn" onclick="sendRequest()">WYŚLIJ LINK RESETUJĄCY</button>
     <div id="req-msg" class="msg" style="display:none;"></div>
-    <div class="link"><a href="/login.html">← Wróć do logowania</a></div>
+    <div class="link"><a href="/login.html" data-t="back">← Wróć do logowania</a></div>
   </div>
 
   <!-- KROK 2: ustawienie nowego hasła (gdy token w URL) -->
   <div id="step-confirm" style="display:none;">
-    <h2>NOWE HASŁO</h2>
-    <div class="sub">Wpisz i potwierdź nowe hasło.<br>Minimum 8 znaków.</div>
+    <h2 data-t="newH">NOWE HASŁO</h2>
+    <div class="sub" data-t="newSub">Wpisz i potwierdź nowe hasło.<br>Minimum 8 znaków.</div>
     <div class="field">
-      <label>NOWE HASŁO</label>
+      <label data-t="newH">NOWE HASŁO</label>
       <input type="password" id="new-pw" placeholder="••••••••" autocomplete="new-password"
              onkeydown="if(event.key==='Enter') confirmReset()">
     </div>
     <div class="field">
-      <label>POWTÓRZ HASŁO</label>
+      <label data-t="newLbl2">POWTÓRZ HASŁO</label>
       <input type="password" id="new-pw2" placeholder="••••••••" autocomplete="new-password"
              onkeydown="if(event.key==='Enter') confirmReset()">
     </div>
-    <button class="btn" id="conf-btn" onclick="confirmReset()">ZAPISZ NOWE HASŁO</button>
+    <button class="btn" id="conf-btn" data-t="newBtn" onclick="confirmReset()">ZAPISZ NOWE HASŁO</button>
     <div id="conf-msg" class="msg" style="display:none;"></div>
-    <div class="link"><a href="/login.html">← Wróć do logowania</a></div>
+    <div class="link"><a href="/login.html" data-t="back">← Wróć do logowania</a></div>
   </div>
 
   <!-- KROK 3: sukces -->
   <div id="step-done" style="display:none;">
-    <h2>✓ HASŁO ZMIENIONE</h2>
-    <div class="sub" style="margin-top:12px;">
+    <h2 data-t="doneH">✓ HASŁO ZMIENIONE</h2>
+    <div class="sub" data-t="doneSub" style="margin-top:12px;">
       Twoje hasło zostało zmienione.<br>Możesz teraz się zalogować.
     </div>
-    <a href="/login.html"><button class="btn" style="margin-top:20px;">ZALOGUJ SIĘ</button></a>
+    <a href="/login.html"><button class="btn" data-t="doneBtn" style="margin-top:20px;">ZALOGUJ SIĘ</button></a>
   </div>
 </div>
 
+<script src="js/srvmsg.js?v=202612280200"></script>
 <script>
+// ── Język: link z e-maila > wybór na tym urządzeniu > język instalacji ───────
+const TXT = {
+  pl: { title: 'Ham Radio Control — Reset hasła', reqH: 'RESET HASŁA', reqLbl: 'EMAIL LUB NAZWA UŻYTKOWNIKA',
+    reqSub: 'Wpisz swój email lub nazwę użytkownika.<br>Wyślemy link resetujący ważny przez 1 godzinę.',
+    reqBtn: 'WYŚLIJ LINK RESETUJĄCY', reqEmpty: 'Wpisz email lub nazwę użytkownika', sending: 'Wysyłam…',
+    sent: '✓ Jeśli konto istnieje i ma przypisany email — link resetujący został wysłany. Sprawdź skrzynkę (i folder SPAM).',
+    back: '← Wróć do logowania', newH: 'NOWE HASŁO', newSub: 'Wpisz i potwierdź nowe hasło.<br>Minimum 8 znaków.',
+    newLbl2: 'POWTÓRZ HASŁO', newBtn: 'ZAPISZ NOWE HASŁO', saving: 'Zapisuję…', pwShort: 'Hasło musi mieć minimum 8 znaków',
+    pwDiff: 'Hasła nie są identyczne', doneH: '✓ HASŁO ZMIENIONE', doneBtn: 'ZALOGUJ SIĘ',
+    doneSub: 'Twoje hasło zostało zmienione.<br>Możesz teraz się zalogować.', srvErr: '✗ Błąd serwera — spróbuj ponownie', err: 'Błąd' },
+  en: { title: 'Ham Radio Control — Password reset', reqH: 'PASSWORD RESET', reqLbl: 'E-MAIL OR USERNAME',
+    reqSub: 'Enter your e-mail address or username.<br>We will send you a reset link valid for 1 hour.',
+    reqBtn: 'SEND RESET LINK', reqEmpty: 'Enter your e-mail address or username', sending: 'Sending…',
+    sent: '✓ If the account exists and has an e-mail address, a reset link has been sent. Check your inbox (and the SPAM folder).',
+    back: '← Back to login', newH: 'NEW PASSWORD', newSub: 'Enter and confirm the new password.<br>At least 8 characters.',
+    newLbl2: 'REPEAT PASSWORD', newBtn: 'SAVE NEW PASSWORD', saving: 'Saving…', pwShort: 'The password must have at least 8 characters',
+    pwDiff: 'The passwords do not match', doneH: '✓ PASSWORD CHANGED', doneBtn: 'LOG IN',
+    doneSub: 'Your password has been changed.<br>You can log in now.', srvErr: '✗ Server error — try again', err: 'Error' },
+};
+let _lang = 'pl';
+function T(k) { return TXT[_lang][k]; }
+function _setLang(l, save) {
+  if (!Object.prototype.hasOwnProperty.call(TXT, l)) return false;
+  _lang = l;
+  if (save) localStorage.setItem('ham_lang', l);
+  document.documentElement.lang = l;
+  document.title = T('title');
+  document.getElementById('lang-btn').textContent = l.toUpperCase();
+  document.querySelectorAll('[data-t]').forEach(e => { e.innerHTML = T(e.dataset.t); });   // own texts only
+  return true;
+}
+if (!_setLang(new URLSearchParams(location.search).get('lang')) && !_setLang(localStorage.getItem('ham_lang'))) {
+  fetch('/api/config/lang').then(r => r.json()).then(d => _setLang(d.lang)).catch(() => {});
+}
+
 // Sprawdź czy mamy token w URL → krok 2
 const _token = new URLSearchParams(location.search).get('token');
 if (_token) {
@@ -118,10 +157,10 @@ function _msg(elId, text, type) {
 // ── Krok 1: wyślij prośbę ────────────────────────────────────────────────────
 async function sendRequest() {
   const email = document.getElementById('req-email').value.trim();
-  if (!email) { _msg('req-msg', 'Wpisz email lub nazwę użytkownika', 'err'); return; }
+  if (!email) { _msg('req-msg', T('reqEmpty'), 'err'); return; }
   const btn = document.getElementById('req-btn');
   btn.disabled = true;
-  btn.textContent = 'Wysyłam…';
+  btn.textContent = T('sending');
   try {
     const r = await fetch('/api/auth/reset-request', {
       method: 'POST',
@@ -129,18 +168,18 @@ async function sendRequest() {
       body: JSON.stringify({
         email,
         base_url: location.origin,
+        lang: _lang,
       }),
     });
     const data = await r.json();
     _msg('req-msg',
-      '✓ Jeśli konto istnieje i ma przypisany email — link resetujący został wysłany. ' +
-      'Sprawdź skrzynkę (i folder SPAM).',
+      T('sent'),
       'ok');
   } catch(e) {
-    _msg('req-msg', '✗ Błąd serwera — spróbuj ponownie', 'err');
+    _msg('req-msg', T('srvErr'), 'err');
   }
   btn.disabled = false;
-  btn.textContent = 'WYŚLIJ LINK RESETUJĄCY';
+  btn.textContent = T('reqBtn');
 }
 
 // ── Krok 2: ustaw nowe hasło ─────────────────────────────────────────────────
@@ -148,14 +187,14 @@ async function confirmReset() {
   const pw  = document.getElementById('new-pw').value;
   const pw2 = document.getElementById('new-pw2').value;
   if (!pw || pw.length < 8) {
-    _msg('conf-msg', 'Hasło musi mieć minimum 8 znaków', 'err'); return;
+    _msg('conf-msg', T('pwShort'), 'err'); return;
   }
   if (pw !== pw2) {
-    _msg('conf-msg', 'Hasła nie są identyczne', 'err'); return;
+    _msg('conf-msg', T('pwDiff'), 'err'); return;
   }
   const btn = document.getElementById('conf-btn');
   btn.disabled = true;
-  btn.textContent = 'Zapisuję…';
+  btn.textContent = T('saving');
   try {
     const r = await fetch('/api/auth/reset-confirm', {
       method: 'POST',
@@ -167,14 +206,14 @@ async function confirmReset() {
       document.getElementById('step-confirm').style.display = 'none';
       document.getElementById('step-done').style.display = '';
     } else {
-      _msg('conf-msg', '✗ ' + (data.error || 'Błąd'), 'err');
+      _msg('conf-msg', '✗ ' + (data.error || T('err')), 'err');
       btn.disabled = false;
-      btn.textContent = 'ZAPISZ NOWE HASŁO';
+      btn.textContent = T('newBtn');
     }
   } catch(e) {
-    _msg('conf-msg', '✗ Błąd serwera', 'err');
+    _msg('conf-msg', T('srvErr'), 'err');
     btn.disabled = false;
-    btn.textContent = 'ZAPISZ NOWE HASŁO';
+    btn.textContent = T('newBtn');
   }
 }
 </script>

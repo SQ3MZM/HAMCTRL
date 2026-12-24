@@ -26,7 +26,7 @@
 ; (to inny numer niz znacznik [build] BUILD-YYYY-MM-DD-... w logu startowym,
 ; ktory zmienia sie prawie na kazdy commit i sluzy do potwierdzenia ze EXE
 ; spakowal najnowszy kod - nie do publicznego wersjonowania).
-#define AppVersion "2.0.19"
+#define AppVersion "2.0.20"
 #define AppPublisher "Franek (Claude.ai) & SQ3MZM Tom"
 #define AppExeName "HAM-RADIO-CTRL.exe"
 #define AppURL "https://github.com/SQ3MZM/HAMCTRL"
@@ -144,10 +144,78 @@ FinishedLabel=Instalacja HAM RADIO CTRL zakonczona.%n%nUruchom aplikacje ze skro
 FinishedLabelNoIcons=HAM RADIO CTRL installation complete.%n%nLaunch the app from the "HAM RADIO CTRL" shortcut in the Start menu. On first run you'll set the admin password, then a browser window with the panel will open.
 FinishedLabel=HAM RADIO CTRL installation complete.%n%nLaunch the app from the "HAM RADIO CTRL" shortcut in the Start menu or on the desktop. On first run you'll set the admin password, then a browser window with the panel will open.
 
+[CustomMessages]
+polish.AppRunning=HAM RADIO CTRL jest uruchomiony.%n%nZamknac go teraz i zainstalowac nowa wersje?%n%nPolaczeni operatorzy zostana rozlaczeni. Upewnij sie, ze nikt wlasnie nie nadaje. Log QSO i ustawienia zostaja.
+english.AppRunning=HAM RADIO CTRL is running.%n%nClose it now and install the new version?%n%nConnected operators will be disconnected. Make sure nobody is transmitting. The QSO log and settings are kept.
+polish.AppClosing=Zamykanie dzialajacego HAM RADIO CTRL...
+english.AppClosing=Closing the running HAM RADIO CTRL...
+polish.AppStillRunning=HAM RADIO CTRL nadal dziala. Zamknij go i sprobuj ponownie.
+english.AppStillRunning=HAM RADIO CTRL is still running. Close it and try again.
+
 [Code]
 function InitializeSetup(): Boolean;
 begin
   Result := True;
+end;
+
+// CLOSE A RUNNING SERVER: the EXE and the _runtime folder can't
+// be replaced while it runs ("DeleteFile failed; code 5"). After asking, the
+// program is told to close itself (stop.request in the data folder - it ends
+// any transmission and closes the QSO log, see webapp._stop_request_loop).
+// Versions without that, and a stuck second process, are closed by force
+// after 15 s; a committed QSO is safe on the disk in that case too.
+function AppRunning(): Boolean;
+var
+  Code: Integer;
+begin
+  Result := Exec(ExpandConstant('{cmd}'),
+    ExpandConstant('/C {sys}\tasklist.exe /FI "IMAGENAME eq {#AppExeName}" | {sys}\find.exe /I "{#AppExeName}"'),
+    '', SW_HIDE, ewWaitUntilTerminated, Code) and (Code = 0);
+end;
+
+function WaitClosed(Seconds: Integer): Boolean;
+var
+  I: Integer;
+begin
+  for I := 1 to Seconds * 2 do
+    if AppRunning() then
+      Sleep(500)
+    else
+      Break;
+  Result := not AppRunning();
+end;
+
+function PrepareToInstall(var NeedsRestart: Boolean): String;
+var
+  Flag: String;
+  Code: Integer;
+begin
+  Result := '';
+  if not AppRunning() then
+    Exit;
+  if SuppressibleMsgBox(CustomMessage('AppRunning'), mbConfirmation, MB_YESNO, IDYES) <> IDYES then
+  begin
+    Result := CustomMessage('AppStillRunning');
+    Exit;
+  end;
+  WizardForm.PreparingLabel.Caption := CustomMessage('AppClosing');
+  WizardForm.PreparingLabel.Visible := True;
+  WizardForm.Refresh;
+  Flag := ExpandConstant('{userappdata}\HAMCTRL\stop.request');
+  if DirExists(ExtractFileDir(Flag)) then
+  begin
+    SaveStringToFile(Flag, 'installer', False);
+    WaitClosed(15);
+    DeleteFile(Flag);
+  end;
+  if AppRunning() then
+  begin
+    Exec(ExpandConstant('{sys}\taskkill.exe'), '/F /T /IM "{#AppExeName}"',
+      '', SW_HIDE, ewWaitUntilTerminated, Code);
+    if not WaitClosed(10) then
+      Result := CustomMessage('AppStillRunning');
+  end;
+  Sleep(1000);   // let Windows release the files
 end;
 
 // FIX: the app's UI always started in Polish regardless of which language

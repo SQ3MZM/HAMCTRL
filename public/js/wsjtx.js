@@ -26,6 +26,7 @@ function _workedKey(call, band, mode) {
 // "every band (and FT8 vs FT4) is a new QSO": a station worked on 40m
 // shouldn't gray out on 20m.
 async function _loadWorkedCalls() {
+  window.NewOnes?.load();   // the new-country badges come from the same log
   try {
     const token = localStorage.getItem('token') || '';
     const r = await fetch('/api/qsolog/calls', {
@@ -913,6 +914,7 @@ function _onAutoQsoComplete(msg) {
   if (msg.dxCall) {
     const band = window.UI?.getBandName ? window.UI.getBandName(S.freq) : '';
     _workedCalls.add(_workedKey(msg.dxCall, band, msg.mode || _decodeMode));
+    window.NewOnes?.add(msg.dxCall, band);
     _renderDecodes();
   }
 
@@ -1266,6 +1268,8 @@ function _decodeRowHtml(d, idx) {
   if (!d.is_tx && (d.message||'').toUpperCase().startsWith('CQ ')) {
     const info = _countryForCall(_extractCall(d.message));
     if (info) country = _countryMode === 'flag' ? info.flag : _esc(info.name);
+    const band = window.UI?.getBandName ? window.UI.getBandName(S.freq) : '';
+    country = (window.NewOnes?.badge(_extractCall(d.message), band) || '') + country;
   }
   return `<div class="wj-decode-row ${cls}"${txStyle} data-idx="${idx}"
     onclick="WSJTX._selectRow(this,${idx})">
@@ -2030,6 +2034,7 @@ async function addLog() {
       // _onAutoQsoComplete). The mini-log refreshes itself via the
       // "qso_logged" broadcast (_onQsoLogged) - no need to add it here manually.
       _workedCalls.add(_workedKey(call, band, mode));
+      window.NewOnes?.add(call, band);
       _renderDecodes();
       // Clear the form
       ['wj-log-call','wj-log-grid','wj-log-rst-rcvd','wj-log-comment'].forEach(id=>{
@@ -2708,6 +2713,7 @@ window.WSJTX = {
   init, refreshOperatorInfo, startWsjtx, stopWsjtx, haltTx, stopTx, clearDecodes, clearRxFreqPanel, handleWS, sendTx, toggleOwnRx,
   tuneToBand, rxEqTx, txEqRx, toggleTxFreeze, _selectRow, searchDxCall, addLog, exportAdif, exportAllTxt, openPskMap,
   toggleHideWorked, loadWorkedCalls: _loadWorkedCalls, toggleCountryMode,
+  rerender() { _renderDecodes(); _renderRxFreqPanel(); },
   updateBeamRow, rotorGoBeam, rotorGoManual, rotorManualClose, rotorManualSubmit,
   toggleTxFreeze, toggleFakeSplit, toggleCqOnly, toggleAutoSeq, setDecodeMode,
   tuneToBand, setTxPeriod,

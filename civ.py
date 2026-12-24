@@ -165,6 +165,8 @@ class CivRig:
         self.bw        = 2400
         self.data_mode = False   # DATA mode (USB-D/LSB-D), from 1A 06 — affects the filter table
         self.ptt       = False
+        self.ptt_keyed = False        # the radio confirmed PTT ON and not yet OFF
+        self.ptt_off_pending = False  # PTT OFF not confirmed - webapp keeps retrying
         # ALC/PWR peak-hold for the CURRENT transmission (reset in
         # set_ptt() on PTT-on). Live SSB voice makes single instantaneous
         # readings look "jumpy"/uncorrelated (huge dynamic range between a
@@ -628,6 +630,8 @@ class CivRig:
             self._pwr_peak_raw = 0
         if self.sim or not self._ser:
             self.ptt = on
+            if not on and self.ptt_keyed and not self.sim:
+                self.ptt_off_pending = True   # port lost while transmitting
             return
         self._tx_priority_active = True
         try:
@@ -642,7 +646,13 @@ class CivRig:
                          f"{'started' if on else 'stopped'} transmitting!")
                 if on:
                     self.ptt = False
+                    self.ptt_off_pending = True   # it may have keyed anyway
                     return
+                if self.ptt_keyed:
+                    self.ptt_off_pending = True
+            else:
+                self.ptt_keyed = on
+                self.ptt_off_pending = False
         finally:
             self._tx_priority_active = False
         self.ptt = on
@@ -845,6 +855,8 @@ class CivRig:
             self.log(f"[keyer] DTR/RTS send: PTT ON - {_why} - aborting, nothing keyed")
             return
         self.ptt = True
+        self.ptt_keyed = True
+        self.ptt_off_pending = False
 
         try:
             # Delay at the start — the radio needs a moment to switch to
@@ -883,11 +895,16 @@ class CivRig:
                 pause(dit * 3)   # gap between letters
             self._set_key(False)   # make sure the key is released
         finally:
+            _off = None
             try:
-                self._transact(bytes([0x1C, 0x00, 0x00]), {0xFB, 0xFA}, 0.4)
+                _off = self._transact(bytes([0x1C, 0x00, 0x00]), {0xFB, 0xFA}, 0.4)
             except Exception:
                 pass
             self.ptt = False
+            if _off is None:
+                self.ptt_off_pending = self.ptt_keyed
+            else:
+                self.ptt_keyed = self.ptt_off_pending = False
 
     async def send_cw_dtr_rts(self, text: str, wpm: int):
         """

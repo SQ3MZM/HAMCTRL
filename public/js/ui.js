@@ -922,7 +922,7 @@ function setPage(name) {
     // init() checks the canvas dimensions (display:none = width:0)
     setTimeout(() => { window.WSJTX?.init?.(); window.WSJTX?.loadWorkedCalls?.(); }, 50);
   }
-  if (name === 'admin')    { window.Admin?.loadUsers?.(); window.Admin?.loadFt8Timers?.(); window.AdminSmtp?.load?.(); window.AdminStatus?.refresh?.(); }
+  if (name === 'admin')    { window.Admin?.loadUsers?.(); window.Admin?.loadFt8Timers?.(); window.AdminSmtp?.load?.(); window.AdminStatus?.refresh?.(); window.AdminStatus?.loadBackups?.(); }
   if (name === 'config')   {
     window.Admin?.loadRotatorConfig?.(); window.Admin?.loadRigFeatures?.(); window.AdminBands?.load?.();
     window.Admin?.loadRelayConfig?.();

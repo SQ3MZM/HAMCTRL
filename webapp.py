@@ -97,14 +97,14 @@ def _cache_static_file(fpath, mime: str) -> tuple:
 # nearly every commit, this one only on an actual release. Keep this in sync
 # with VERSION (repo root) and #define AppVersion in HAMCTRL-installer.iss -
 # all three are bumped together at release time, not per-commit.
-SERVER_VERSION = "2.0.19"
+SERVER_VERSION = "2.0.20"
 
 # Internal per-commit diagnostic marker (see the comment above). Defined
 # once here and printed both at server startup (server.py::amain, so it's
 # visible without needing to transmit anything first) and at first FT8/FT4
 # TX encode below - the two used to be out of sync (only the TX-time print
 # existed despite the comment above claiming "printed at startup").
-BUILD_MARKER = "BUILD-2026-12-10-V2.0.19"
+BUILD_MARKER = "BUILD-2026-12-24-V2.0.20"
 
 # ── Update check ──────────────────────────────────────────────────────────────
 # HAMCTRL checks GitHub Releases for a newer version and shows the admin a
@@ -143,6 +143,8 @@ from wsjtx_udp import WsjtxUdpServer
 from ft8_all_log import Ft8AllLog
 from psk_reporter import PskReporter
 from audit_log import AuditLog
+from auto_backup import AutoBackup, BackupError
+from cty_update import CtyList
 from tunnel_manager import TunnelManager
 from rotator import Rotator
 from rigcat import RigCAT
@@ -623,6 +625,12 @@ class App:
         self._pre_pcm_cache = None  # (call_to, call_de, report, pcm_bytes, duration)  # auto-TX dedup: (call_to, report_or_grid)
         self._tx_watchdog_task = None  # asyncio Task for auto-off PTT
         self._tune_stop = False  # aborts the Tune tone
+        self._tune_active = False
+        self._tune_ws = None           # connection that started TUNE
+        self._tune_ws_gone = None
+        self._ptt_owner = None         # who keyed voice PTT - see _tx_guard_tick
+        self._ptt_off_tries, self._ptt_off_next, self._ptt_alarm_t = 0, 0, 0
+        self._ptt_alarms = 0
 
         # COM Bridge WS - for Windows EXE clients that create a virtual COM.
         # Clients connect over WSS to /ws/com-bridge, get a service->COM
@@ -842,6 +850,7 @@ class App:
         # this pump drains and broadcasts them at a steady rate instead.
         self._supervise(lambda: self._telemetry_pump(), "telemetry_pump")
         self._supervise(lambda: self._audio_scope_loop(), "audio_scope")
+        self._supervise(lambda: self._tx_guard_loop(), "tx_guard")
         # Update check: once at startup, in the background, admin-only notice.
         # Never blocks startup and stays silent on any network error.
         self._supervise(lambda: self._update_check_loop(), "update_check")
@@ -859,6 +868,17 @@ class App:
         # FT8/FT4, osobno dla kazdego operatora - patrz ft8_all_log.py.
         self._all_log = Ft8AllLog(DATA)
         self._audit = AuditLog(DATA)   # station log for the admin
+        # Automatic copies of the log/accounts/settings (auto_backup.py). The
+        # copy at the first start of a new version is made here, before use.
+        self._backup = AutoBackup(DATA)
+        self._backup.on_start(BUILD_MARKER)
+        self._supervise(lambda: self._backup_loop(), "backup")
+        # DXCC country list, refreshed weekly (cty_update.py)
+        self._cty = CtyList(PUBLIC / "js" / "cty_data.js", DATA)
+        self._supervise(lambda: self._cty_loop(), "cty_update")
+        self._upload_lock = asyncio.Lock()
+        self._supervise(lambda: self._upload_loop(), "qso_upload")
+        self._supervise(lambda: self._stop_request_loop(), "stop_request")
         self._alert_last = {}          # alert kind -> last e-mail time (rate limit)
         # PSK Reporter upload (2026-11-14) - off unless the admin enables it.
         self._psk = PskReporter(self._psk_cfg)
@@ -1446,6 +1466,9 @@ class App:
         prev_owner = self.radio_lock.get("user_id")
         if prev_owner and prev_owner == self._ft8_rx_owner_uid and self._ft8_rx_enabled:
             asyncio.ensure_future(self._stop_wsjtx_auto("oddanie radia"))
+        # ...and anything they left transmitting (CQ used to call forever).
+        if prev_owner:
+            self._stop_tx_task = asyncio.ensure_future(self._stop_unattended_tx(prev_owner))
         self.radio_lock.update({
             "user_id": None, "username": None,
             "callsign": None, "locked_at": None, "last_activity": None,
@@ -1512,82 +1535,192 @@ class App:
     # functionality - the real PTT watchdog is the second definition,
     # works independently, and is left unchanged.
 
-    async def _start_tune(self, duration_s: float, tone_hz: float = 1500.0):
+    async def _start_tune(self, duration_s: float, tone_hz: float = 1500.0, ws=None):
         """Transmit a steady tone for duration_s seconds, for ATU tuning.
 
-        Generates a PCM sine wave at tone_hz (default 1500Hz - the middle
-        of the SSB band), 16-bit, mono, 12000 Hz sample rate. Sent through
-        the existing audio TX pipeline. PTT is turned on directly via
-        CI-V, turned off when finished. Actively checks self._tune_stop.
+        Same path and same drive level as FT8/FT4: 48 kHz int16 mono, base
+        amplitude 0.12, multiplied by txVolume in _webrtc_playback_loop
+        (bulk_tx). Holds _ft8_tx_lock so an FT8 transmission can't start on
+        top of the tone. Ends on time, on _tune_stop, or when PTT drops.
         """
-        import math
-        try:
+        if (self._tune_active or self._ft8_tx_lock.locked() or self.rig.ptt
+                or getattr(self, "_vk_playing", None)):
+            await self.hub.broadcast({"type": "toast", "level": "error",
+                "msg": "⛔ TUNE: trwa nadawanie — najpierw je zatrzymaj"})
+            return
+        async with self._ft8_tx_lock:
+            started_audio = False
             self._tune_stop = False
             self._tune_active = True   # SWR protection stays out of the way
-            print(f"[tune] START {tone_hz}Hz for {duration_s}s")
-            await self.hub.broadcast({"type": "tune_status", "active": True,
-                                      "duration": duration_s, "tone": tone_hz})
+            self._tune_ws = ws
+            self._tune_ws_gone = None
+            try:
+                if not self.audio.tx_active:
+                    dev = self.cfg.get("audio", {}).get("txDevice")
+                    if not self.audio.start_tx(device=dev):
+                        await self.hub.broadcast({"type": "toast", "level": "error",
+                            "msg": "⛔ TUNE: nie udało się otworzyć karty dźwiękowej TX"})
+                        return
+                    started_audio = True
+                self.audio.bulk_tx = True
+                rate, frame = 48000, 960          # 20 ms frames
+                total = int(duration_s * rate / frame)
 
-            # Turn on PTT
-            self.rig.ptt = True
-            if not self.rig.sim:
-                try: await self.rig.set_ptt(True)
-                except Exception as e: print(f"[tune] set_ptt error: {e}")
-            await self.hub.broadcast({"type": "ptt", "ptt": True})
+                def tone(i):
+                    n = np.arange(i * frame, (i + 1) * frame)
+                    s = np.sin(2 * np.pi * tone_hz * n / rate)
+                    if i == 0:                    # 5 ms fade-in, no key click
+                        s[:240] *= np.linspace(0.0, 1.0, 240)
+                    return (s * 32767 * 0.12).astype(np.int16).tobytes()
 
-            # Generate the tone PCM and feed it through the audio stream
-            sample_rate = 12000
-            chunk_size = 4800  # 400ms per chunk
-            total_samples = int(duration_s * sample_rate)
-            samples_sent = 0
-            phase = 0.0
-            two_pi_over_sr = 2.0 * math.pi * tone_hz / sample_rate
-            vol = min(float(self.cfg.get("audio", {}).get("txVolume", 1.0)), 8.0)
-            amp_scale = 0.6 * vol
-
-            # bulk_tx=True here (mirrors the FT8/FT4 TX sequence) keeps this
-            # synthesized tuning tone on the flat-multiplier path in
-            # _webrtc_playback_loop instead of the SSB mic AGC path (added
-            # 2026-09-04, see txGainModeSsb) - AGC is for the live
-            # microphone signal only, a constant-amplitude tone has nothing
-            # for it to normalize and would just override the intended
-            # amp_scale above with its own target level.
-            self.audio.bulk_tx = True
-
-            while samples_sent < total_samples and not self._tune_stop:
-                chunk = bytearray()
-                for _ in range(chunk_size):
-                    if samples_sent >= total_samples: break
-                    v = int(math.sin(phase) * 32767 * amp_scale)
-                    v = max(-32767, min(32767, v))
-                    chunk += v.to_bytes(2, 'little', signed=True)
-                    phase += two_pi_over_sr
-                    if phase > math.pi * 2: phase -= math.pi * 2
-                    samples_sent += 1
-                if hasattr(self.audio, 'feed_tx_pcm'):
-                    try: self.audio.feed_tx_pcm(bytes(chunk))
-                    except Exception as e: print(f"[tune] feed error: {e}")
-                await asyncio.sleep(chunk_size / sample_rate * 0.9)
-
-            # Turn off PTT
-            self.rig.ptt = False
-            if not self.rig.sim:
+                print(f"[tune] START {tone_hz}Hz for {duration_s}s", flush=True)
+                await self.rig.set_ptt(True)
+                if not self.rig.ptt:
+                    await self.hub.broadcast({"type": "toast", "level": "error",
+                        "msg": "⛔ TUNE: radio nie potwierdziło nadawania"})
+                    return
+                await self.hub.broadcast({"type": "tune_status", "active": True,
+                                          "duration": duration_s, "tone": tone_hz})
+                await self.hub.broadcast({"type": "ptt", "ptt": True})
+                # Paced against a fixed clock, ~100 ms ahead of the sound card,
+                # so STOP takes effect at once.
+                t0 = time.monotonic()
+                for i in range(total):
+                    if self._tune_stop or not self.rig.ptt:
+                        break
+                    self.audio.feed_tx_pcm(tone(i))
+                    delay = t0 + (i - 5) * 0.02 - time.monotonic()
+                    if delay > 0:
+                        await asyncio.sleep(delay)
+                else:
+                    await asyncio.sleep(0.14)     # let the last frames play out
+            except Exception as e:
+                print(f"[tune] error: {e}", flush=True)
+            finally:
+                try:
+                    while True:
+                        self.audio._webrtc_pcm_queue.get_nowait()
+                except Exception:
+                    pass
                 try: await self.rig.set_ptt(False)
-                except Exception as e: print(f"[tune] set_ptt(False) error: {e}")
-            await self.hub.broadcast({"type": "ptt", "ptt": False})
-            await self.hub.broadcast({"type": "tune_status", "active": False})
-            print(f"[tune] STOP (stop_flag={self._tune_stop})")
-        except Exception as e:
-            print(f"[tune] error: {e}")
-            self.rig.ptt = False
-            if not self.rig.sim:
-                try: await self.rig.set_ptt(False)
-                except: pass
-            await self.hub.broadcast({"type": "ptt", "ptt": False})
-            await self.hub.broadcast({"type": "tune_status", "active": False})
-        finally:
-            self.audio.bulk_tx = False  # restore anti-lag / SSB-mic path for whatever transmits next
-            self._tune_active = False
+                except Exception as e: print(f"[tune] set_ptt(False) error: {e}", flush=True)
+                self.rig.ptt = False
+                self.audio.bulk_tx = False  # back to the SSB-mic path
+                if started_audio and self.audio.tx_active:
+                    self.audio.stop_tx()
+                self._tune_active = False
+                self._tune_ws = None
+                await self.hub.broadcast({"type": "ptt", "ptt": False})
+                await self.hub.broadcast({"type": "tune_status", "active": False})
+                print(f"[tune] STOP (stop_flag={self._tune_stop})", flush=True)
+
+    # ── TX guard: nobody at the controls / radio didn't confirm RX ─────
+    _PTT_GONE_S = 6.0     # keying connection closed (the page reconnects after 3 s)
+    _PTT_KEEP_S = 10.0    # page went silent without closing (it reports every 2 s)
+
+    async def _tx_guard_loop(self):
+        while True:
+            await asyncio.sleep(0.5)
+            await self._tx_guard_tick()
+
+    def _ptt_keep(self, uid, ws) -> bool:
+        """The page that keyed PTT is still there (also after a reconnect).
+        Never keys the radio by itself - False means "you're not transmitting"."""
+        o = self._ptt_owner
+        if not o or o["uid"] != uid or not self.rig.ptt:
+            return False
+        o.update(ws=ws, keep=time.monotonic(), gone=None)
+        return True
+
+    async def _tx_guard_tick(self):
+        now = time.monotonic()
+        o = self._ptt_owner
+        if o and not self.rig.ptt:
+            self._ptt_owner = o = None
+        if o:
+            if o["ws"] in self.online_users:
+                o["gone"] = None
+            elif o["gone"] is None:
+                o["gone"] = now
+            if ((o["gone"] is not None and now - o["gone"] > self._PTT_GONE_S)
+                    or (o["keep"] is not None and now - o["keep"] > self._PTT_KEEP_S)):
+                await self._drop_ptt("utracono połączenie z operatorem")
+        if self._tune_active and self._tune_ws is not None:
+            if self._tune_ws in self.online_users:
+                self._tune_ws_gone = None
+            elif self._tune_ws_gone is None:
+                self._tune_ws_gone = now
+            elif now - self._tune_ws_gone > self._PTT_GONE_S:
+                self._tune_stop = True
+        await self._ptt_off_retry(now)
+
+    async def _drop_ptt(self, reason: str):
+        """Unkey a transmission whose operator is gone."""
+        self._ptt_owner = None
+        print(f"[ptt] dropped: {reason}", flush=True)
+        _ptt_log_line(f"PTT dropped: {reason}")
+        self.rig.ptt = False
+        try: await self.rig.set_ptt(False)
+        except Exception as e: print(f"[ptt] drop error: {e}", flush=True)
+        if self._tx_watchdog_task:
+            self._tx_watchdog_task.cancel()
+            self._tx_watchdog_task = None
+        await self.hub.broadcast({"type": "ptt", "ptt": False})
+        await self.hub.broadcast({"type": "toast", "level": "error",
+                                  "msg": f"⛔ PTT wyłączone — {reason}"})
+
+    async def _ptt_off_retry(self, now: float):
+        """The radio didn't confirm PTT OFF: keep asking until it does."""
+        r = self.rig
+        if not getattr(r, "ptt_off_pending", False):
+            if self._ptt_alarm_t:
+                self._ptt_alarm_t = 0
+                await self.hub.broadcast({"type": "toast", "msg": "✓ Radio potwierdziło koniec nadawania"})
+            self._ptt_off_tries, self._ptt_off_next, self._ptt_alarms = 0, 0, 0
+            return
+        if r.ptt or now < self._ptt_off_next:
+            return
+        self._ptt_off_tries += 1
+        self._ptt_off_next = now + (1.0 if self._ptt_off_tries < 10 else 5.0)
+        try: await r.set_ptt(False)
+        except Exception: pass
+        if not r.ptt_off_pending:
+            return
+        if not getattr(r, "ptt_keyed", False):
+            # PTT ON was never confirmed either (radio off?) - no alarm
+            if self._ptt_off_tries >= 10:
+                r.ptt_off_pending = False
+            return
+        if (self._ptt_off_tries >= 2 and self._ptt_alarms < 4
+                and (not self._ptt_alarm_t or now - self._ptt_alarm_t > 30)):
+            first = not self._ptt_alarm_t
+            self._ptt_alarms += 1
+            self._ptt_alarm_t = now
+            await self.hub.broadcast({"type": "toast", "level": "error",
+                "msg": "⚠ UWAGA: radio nie potwierdza wyłączenia PTT — może nadal nadawać! Sprawdź radio."})
+            if first:
+                print("[ptt] ALARM: radio does not confirm PTT OFF - retrying", flush=True)
+                _ptt_log_line("ALARM: radio does not confirm PTT OFF - retrying")
+                self._alert_task = asyncio.ensure_future(self._admin_alert(
+                    "ptt", "Radio nie potwierdza wyłączenia PTT - może nadal nadawać",
+                    "The radio does not confirm PTT off - it may still be transmitting"))
+
+    async def _stop_unattended_tx(self, uid):
+        """Everything this operator left transmitting: CQ loop, auto-QSO,
+        FT8 in progress, TUNE, voice keyer, voice PTT."""
+        if self._autoqso_uid == uid and (self._cq_calling or self._qso_engine.is_active()
+                                         or self._ft8_tx_lock.locked()):
+            print(f"[ft8] operator uid={uid!r} left - stopping CQ/automation", flush=True)
+            self._stop_cq_calling()          # also sets _ft8_tx_abort
+            self._autoqso_tx_seq += 1        # drop anything already scheduled
+            if self._qso_engine.is_active():
+                self._qso_engine.abort_qso()
+                self._qso_period_locked = False
+            await self.hub.broadcast({"type": "auto_qso_status", "state": "IDLE", "partner": None})
+        self._tune_stop = True
+        self._vk_abort = True
+        if self._ptt_owner and self._ptt_owner["uid"] == uid and self.rig.ptt:
+            await self._drop_ptt("operator oddał radio")
 
     # ── SWR TX protection (2026-11-14) ─────────────────────────────────
     # A remote operator can't see or hear that an antenna/feeder just failed
@@ -1620,10 +1753,11 @@ class App:
         print(f"[swr] TX STOPPED: SWR {swr:.1f} > {self._SWR_TRIP}", flush=True)
         self._audit.add("swr_trip", self.radio_lock.get("callsign") or "", "",
                         f"SWR {swr:.1f} na {getattr(self.rig, 'freq', 0) / 1e6:.3f} MHz")
+        _mhz = f"{getattr(self.rig, 'freq', 0) / 1e6:.3f}"
+        _op = self.radio_lock.get("callsign") or "?"
         asyncio.ensure_future(self._admin_alert(
-            "swr", f"Ochrona SWR przerwala nadawanie: SWR {swr:.1f} na "
-                   f"{getattr(self.rig, 'freq', 0) / 1e6:.3f} MHz "
-                   f"(operator {self.radio_lock.get('callsign') or '?'})"))
+            "swr", f"Ochrona SWR przerwała nadawanie: SWR {swr:.1f} na {_mhz} MHz (operator {_op})",
+            f"SWR protection stopped the transmission: SWR {swr:.1f} on {_mhz} MHz (operator {_op})"))
         _ptt_log_line(f"SWR protection: TX stopped at SWR {swr:.1f}")
         self._ft8_tx_abort = True
         self._stop_cq_calling()
@@ -1882,7 +2016,7 @@ class App:
     # 30 minutes per kind.
     _ALERT_EVERY_S = 1800
 
-    async def _admin_alert(self, kind: str, text: str, force: bool = False):
+    async def _admin_alert(self, kind: str, text: str, en: str, force: bool = False):
         self._audit.add("alert", "", "", text)
         print(f"[alert] {kind}: {text}", flush=True)
         if not (force or self.cfg.get("alertEmail")):
@@ -1895,9 +2029,13 @@ class App:
                      if u.get("role") == "admin" and u.get("active", True) and u.get("email")})
         results = []
         for addr in to:
-            ok, err = await self._send_email(addr, f"HAMCTRL - alarm: {text[:60]}",
-                                             f"{text}\n\nStacja: {CALLSIGN}\n"
-                                             f"Czas: {time.strftime('%Y-%m-%d %H:%M:%S')}\n")
+            when = time.strftime('%Y-%m-%d %H:%M:%S')
+            if self._lang() == "en":
+                ok, err = await self._send_email(addr, f"HAMCTRL - alert: {en[:60]}",
+                                                 f"{en}\n\nStation: {CALLSIGN}\nTime: {when}\n")
+            else:
+                ok, err = await self._send_email(addr, f"HAMCTRL - alarm: {text[:60]}",
+                                                 f"{text}\n\nStacja: {CALLSIGN}\nCzas: {when}\n")
             results.append((addr, ok, err))
             if not ok:
                 print(f"[alert] e-mail to {addr} failed: {err}", flush=True)
@@ -1905,7 +2043,7 @@ class App:
 
     async def _health_watch(self):
         """Background check every 30 s for the admin alerts above."""
-        rig_down = audio_down = None
+        rig_down = audio_down = rx_down = None
         last_cert_check = 0.0
         await asyncio.sleep(60)          # let everything start up first
         while True:
@@ -1916,7 +2054,8 @@ class App:
                     if not getattr(self.rig, "connected", True):
                         rig_down = rig_down or now
                         if now - rig_down > 60:
-                            await self._admin_alert("radio", "Utracono polaczenie z radiem (CI-V / port COM) - od ponad minuty")
+                            await self._admin_alert("radio", "Utracono połączenie z radiem (CI-V / port COM) - od ponad minuty",
+                                                    "Connection to the radio lost (CI-V / COM port) - for over a minute")
                     else:
                         rig_down = None
                 # Audio engine (ham_audio.exe)
@@ -1924,9 +2063,18 @@ class App:
                 if ra is not None and not getattr(ra, "_connected", True):
                     audio_down = audio_down or now
                     if now - audio_down > 60:
-                        await self._admin_alert("audio", "Silnik audio (ham_audio) nie odpowiada od ponad minuty - brak dzwieku i dekodowania FT8")
+                        await self._admin_alert("audio", "Silnik audio (ham_audio) nie odpowiada od ponad minuty - brak dźwięku i dekodowania FT8",
+                                                "The audio engine (ham_audio) has not responded for over a minute - no sound and no FT8 decoding")
                 else:
                     audio_down = None
+                # RX sound card (listening + FT8 waterfall)
+                if getattr(self.audio, "rx_wanted", False) and not self.audio.rx_active:
+                    rx_down = rx_down or now
+                    if now - rx_down > 60:
+                        await self._admin_alert("audio_rx", "Karta dźwiękowa RX niedostępna od ponad minuty - brak odsłuchu; serwer próbuje ją otworzyć co 5 s",
+                                                "RX sound card unavailable for over a minute - no receive audio; the server tries to open it every 5 s")
+                else:
+                    rx_down = None
                 # HTTPS certificate - twice a day is plenty
                 if now - last_cert_check > 43200:
                     last_cert_check = now
@@ -1937,7 +2085,8 @@ class App:
                             na = _ssl._ssl._test_decode_cert(str(cert)).get("notAfter")
                             days = (_ssl.cert_time_to_seconds(na) - now) / 86400 if na else 999
                             if days < 14:
-                                await self._admin_alert("cert", f"Certyfikat HTTPS wygasa za {max(0, int(days))} dni ({na})")
+                                await self._admin_alert("cert", f"Certyfikat HTTPS wygasa za {max(0, int(days))} dni ({na})",
+                                                        f"The HTTPS certificate expires in {max(0, int(days))} days ({na})")
                         except Exception as e:
                             print(f"[alert] cert check error: {e}", flush=True)
             except Exception as e:
@@ -2199,7 +2348,7 @@ class App:
             return True
         return False
 
-    async def _send_2fa_email_code(self, u: dict, purpose: str = "logowanie"):
+    async def _send_2fa_email_code(self, u: dict, lang: str = "pl", enable: bool = False):
         """Send a 6-digit one-time code (valid 10 min) to the account's
         e-mail. Returns (ok, error)."""
         if not u.get("email"):
@@ -2207,11 +2356,19 @@ class App:
         code = f"{secrets.randbelow(1_000_000):06d}"
         self._tfa_email_codes[u["id"]] = {"hash": hash_pw_secure(code),
                                           "exp": time.time() + 600, "tries": 0}
+        if lang == "en":
+            what = "switching on two-factor login" if enable else "login"
+            return await self._send_email(
+                u["email"], f"HAMCTRL - code: {code}",
+                f"Your one-time code ({what}) for the account {u.get('username')}: {code}\n\n"
+                f"The code is valid for 10 minutes. If it is not you trying to log in, "
+                f"change your password.\n")
+        what = "włączenie logowania dwuetapowego" if enable else "logowanie"
         return await self._send_email(
             u["email"], f"HAMCTRL - kod: {code}",
-            f"Twoj jednorazowy kod ({purpose}) dla konta {u.get('username')}: {code}\n\n"
-            f"Kod jest wazny 10 minut. Jesli to nie Ty probujesz sie zalogowac, "
-            f"zmien haslo.\n")
+            f"Twój jednorazowy kod ({what}) dla konta {u.get('username')}: {code}\n\n"
+            f"Kod jest ważny 10 minut. Jeśli to nie Ty próbujesz się zalogować, "
+            f"zmień hasło.\n")
 
     def _radio_idle_left_s(self):
         if not self.radio_lock.get("user_id"):
@@ -2254,6 +2411,12 @@ class App:
                 print(f"[radio_lock] watchdog error: {e}")
 
     # ── SMTP — password reset ────────────────────────────────────────────────────
+    def _lang(self, body=None) -> str:
+        """Language of an e-mail: what the user's page is set to, otherwise
+        the language chosen at installation (also used for admin alerts)."""
+        lang = (body or {}).get("lang") if isinstance(body, dict) else None
+        return lang if lang in ("pl", "en") else ("en" if self.cfg.get("lang") == "en" else "pl")
+
     async def _send_email(self, to_email: str, subject: str, body: str):
         """Generic SMTP send (subject + plain-text body) using the same SMTP
         config as password reset. Returns (True, None) or (False, error).
@@ -2286,7 +2449,8 @@ class App:
             print(f"[smtp] Send error to {to_email}: {e}")
             return False, str(e)
 
-    async def _send_reset_email(self, to_email: str, username: str, token: str, base_url: str):
+    async def _send_reset_email(self, to_email: str, username: str, token: str, base_url: str,
+                                lang: str = "pl"):
         """
         Send an email via SMTP. Returns (True, None) or (False, error_str).
         """
@@ -2299,17 +2463,25 @@ class App:
         if not smtp_cfg.get("password"):
             return False, "Brak hasla SMTP — zapisz konfiguracje SMTP z haslem"
 
-        reset_url = f"{base_url.rstrip('/')}/reset.html?token={token}"
+        reset_url = f"{base_url.rstrip('/')}/reset.html?token={token}&lang={lang}"
         msg = email.message.EmailMessage()
-        msg["Subject"] = "Ham Radio Control — reset hasla"
+        msg["Subject"] = ("Ham Radio Control — password reset" if lang == "en"
+                          else "Ham Radio Control — reset hasła")
         msg["From"]    = smtp_cfg.get("from") or smtp_cfg["user"]
         msg["To"]      = to_email
         msg.set_content(
-            f"Czesc {username},\n\n"
-            f"Prosba o reset hasla dla konta Ham Radio Control Server.\n\n"
-            f"Kliknij ponizszy link (wazny przez 1 godzine):\n\n"
+            f"Hello {username},\n\n"
+            f"A password reset was requested for your Ham Radio Control Server account.\n\n"
+            f"Click the link below (valid for 1 hour):\n\n"
             f"  {reset_url}\n\n"
-            f"Jesli nie prosiles o reset hasla — zignoruj ten email.\n\n"
+            f"If you did not ask for a password reset, ignore this e-mail.\n\n"
+            f"73 de Ham Radio Control Server\n"
+            if lang == "en" else
+            f"Cześć {username},\n\n"
+            f"Otrzymaliśmy prośbę o reset hasła do konta Ham Radio Control Server.\n\n"
+            f"Kliknij poniższy link (ważny przez 1 godzinę):\n\n"
+            f"  {reset_url}\n\n"
+            f"Jeśli to nie Ty prosisz o reset hasła — zignoruj ten e-mail.\n\n"
             f"73 de Ham Radio Control Server\n"
         )
 
@@ -2627,7 +2799,7 @@ class App:
             _tfa = u.get("twofa") or {}
             if _tfa.get("method") in ("totp", "email"):
                 if _tfa["method"] == "email":
-                    _ok_mail, _err = await self._send_2fa_email_code(u)
+                    _ok_mail, _err = await self._send_2fa_email_code(u, self._lang(body))
                     if not _ok_mail:
                         return 500, {"error": f"Nie udalo sie wyslac kodu e-mail: {_err}"}
                 _chal = jwt_sign({"tfa_uid": u["id"], "pw_ver": int(u.get("pw_ver", 0))},
@@ -2685,7 +2857,7 @@ class App:
                 from auth import make_reset_token
                 token    = make_reset_token(u["id"], u["username"], u["email"])
                 base_url = self._safe_reset_base_url(body.get("base_url", ""))
-                ok, err  = await self._send_reset_email(u["email"], u["username"], token, base_url)
+                ok, err  = await self._send_reset_email(u["email"], u["username"], token, base_url, self._lang(body))
                 if not ok:
                     # Do NOT log the token itself — the log is a place a token
                     # could leak from, and it grants account takeover. Log only
@@ -2793,7 +2965,7 @@ class App:
                 save_json(USR_F, self.users)
                 return 200, {"secret": _sec, "uri": totp_uri(_sec, _u.get("username", "user"))}
             if _act == "setup-email":
-                _ok_mail, _err = await self._send_2fa_email_code(_u, "wlaczenie logowania dwuetapowego")
+                _ok_mail, _err = await self._send_2fa_email_code(_u, self._lang(body), enable=True)
                 if not _ok_mail:
                     return 400, {"error": f"Nie udalo sie wyslac kodu: {_err}"}
                 _u["twofa_pending"] = {"method": "email"}
@@ -3430,8 +3602,9 @@ class App:
             try:
                 _qso_rows = await asyncio.to_thread(qso_db.export_all_rows)
             except Exception as _e:
+                # Never hand out a backup that silently lacks the log
                 print(f"[backup] QSO log export error: {_e}", flush=True)
-                _qso_rows = []
+                return 500, {"error": f"Nie udalo sie odczytac logu QSO: {_e}"}
             return 200, {
                 "ok": True,
                 "backup_version": 2,
@@ -3448,6 +3621,10 @@ class App:
             data = body.get("backup", body)  # accept {backup:{...}} or directly
             if not isinstance(data, dict):
                 return 400, {"error": "Nieprawidlowy format backupu"}
+            try:
+                await self._backup_before("restore")
+            except BackupError as _e:
+                return 500, {"error": f"Nic nie zmieniono - nie udalo sie zrobic kopii: {_e}"}
             restored = []
             if "config" in data and isinstance(data["config"], dict):
                 self.cfg = data["config"]
@@ -3458,23 +3635,36 @@ class App:
                 save_json(USR_F, self.users)
                 restored.append("users")
             if isinstance(data.get("qso_log"), list) and data["qso_log"]:
-                # Added to the existing log, never replacing it - the same
-                # duplicate check as ADIF import skips contacts already there.
-                _by_uid = {}
-                for _row in data["qso_log"]:
-                    if isinstance(_row, dict) and _row.get("user_id"):
-                        _by_uid.setdefault(str(_row["user_id"]), []).append(_row)
-                _ins = _dup = 0
-                for _u, _rows in _by_uid.items():
-                    _r = await asyncio.to_thread(qso_db.add_qsos_bulk, _u, _rows)
-                    _ins += _r.get("inserted", 0)
-                    _dup += _r.get("duplicates", 0)
-                restored.append(f"log QSO (+{_ins} nowych, {_dup} juz bylo)")
+                _ins, _dup, _bad = await self._merge_log(data["qso_log"])
+                restored.append(f"log QSO (+{_ins} nowych, {_dup} juz bylo, {_bad} pominietych)")
             if not restored:
                 return 400, {"error": "Backup nie zawiera config, users ani logu QSO"}
             self._audit.add("restore", user.get("username"), client_ip, ", ".join(restored))
             return 200, {"ok": True, "restored": restored,
                          "message": "Przywrocono. Zrestartuj serwer aby zastosowac wszystkie zmiany."}
+
+        # ── Automatic backups (admin) - list / make now / restore the log ─
+        if p == "/api/admin/backups" and method == "GET":
+            if role != "admin": return 403, {"error": "Tylko admin"}
+            return 200, {"dir": str(self._backup.dir), "error_text": self._backup.last_error,
+                         "backups": await asyncio.to_thread(self._backup.list)}
+
+        if p == "/api/admin/backups" and method == "POST":
+            if role != "admin": return 403, {"error": "Tylko admin"}
+            try:
+                if body.get("action") == "now":
+                    res = await asyncio.to_thread(self._backup.snapshot, "manual")
+                    self._audit.add("backup", user.get("username"), client_ip, res["name"])
+                    return 200, {"ok": True, **res}
+                if body.get("action") == "restore":
+                    rows = await asyncio.to_thread(self._backup.read_log, body.get("name"))
+                    await self._backup_before("restore")
+                    _ins, _dup, _bad = await self._merge_log(rows)
+                    self._audit.add("restore", user.get("username"), client_ip, f"{body.get('name')} +{_ins} QSO")
+                    return 200, {"ok": True, "inserted": _ins, "duplicates": _dup, "skipped": _bad}
+            except Exception as _e:
+                return 500, {"error": str(_e)}
+            return 400, {"error": "Nieznana akcja"}
 
         if p == "/api/auth/me" and method == "GET":
             u_obj = self.find_user_by_id(uid)
@@ -3652,7 +3842,7 @@ class App:
             if not to_email:
                 return 400, {"error": "Podaj adres email docelowy w polu 'EMAIL TESTOWY — WYŚLIJ NA'"}
             base_url = body.get("base_url", f"http://localhost:{PORT}")
-            ok, err  = await self._send_reset_email(to_email, "test", "TEST_TOKEN_XXXX", base_url)
+            ok, err  = await self._send_reset_email(to_email, "test", "TEST_TOKEN_XXXX", base_url, self._lang(body))
             if ok:
                 return 200, {"ok": True,  "message": f"✓ Email testowy wysłany do {to_email}"}
             return     200, {"ok": False, "message": f"✗ Błąd: {err}"}
@@ -3680,6 +3870,8 @@ class App:
                 self.cfg["clublogApiKey"] = encrypt_secret(_k) if _k else ""
                 save_json(CFG_F, self.cfg)
             save_json(USR_F, self.users)
+            for _u in (self.users if "api_key" in body and role == "admin" else [u_obj]):
+                qso_db.upload_release(_u["id"], "clublog")
             return 200, {"ok": True}
 
         if p == "/api/voicekeyer" and method == "GET":
@@ -3738,7 +3930,8 @@ class App:
                 self.cfg["alertEmail"] = bool(body["enabled"])
                 save_json(CFG_F, self.cfg)
             if body.get("test"):
-                _res = await self._admin_alert("test", f"Test alarmow HAMCTRL (wyslal {user.get('username')})", force=True)
+                _res = await self._admin_alert("test", f"Test alarmów HAMCTRL (wysłał {user.get('username')})",
+                                               f"HAMCTRL alert test (sent by {user.get('username')})", force=True)
                 if not _res:
                     return 400, {"error": "Brak adresow: zaden aktywny admin nie ma wpisanego e-maila"}
                 _bad = [a for a, ok, _e in _res if not ok]
@@ -4759,6 +4952,7 @@ class App:
             if not self._can_operate_tx(uid, role):
                 return 403, {"error": "Tylko osoba trzymajaca TRX moze zatrzymac nadawanie"}
             self._ft8_tx_abort = True
+            self._tune_stop = True
             self._stop_cq_calling()  # stop periodic CQ
             # See the identical block/comment in WS "ft8_tx_stop" above —
             # the frontend's haltTx() sends BOTH (WS + this REST call) on
@@ -4986,6 +5180,7 @@ class App:
                 "liveEnabled":  bool(body.get("liveEnabled", False)),
             }
             save_json(USR_F, self.users)
+            qso_db.upload_release(u["id"], "cloudlog")
             return 200, {"ok": True}
 
         if p == "/api/cloudlog/test" and method == "POST":
@@ -5245,6 +5440,10 @@ class App:
             if target_uid != uid and not is_admin_user:
                 return 403, {"error": "Brak uprawnień"}
             # Deleting thousands of QSOs can take a while - don't block the event loop
+            try:
+                await self._backup_before("delete")
+            except BackupError as _e:
+                return 500, {"error": f"Log nie zostal skasowany - nie udalo sie zrobic kopii: {_e}"}
             count = await asyncio.to_thread(qso_db.delete_all, target_uid)
             return 200, {"ok": True, "count": count}
 
@@ -5282,6 +5481,9 @@ class App:
                 # seconds. Calling it synchronously would FREEZE the event
                 # loop - every user would stall, WebSockets would time out.
                 # Run it in a thread.
+                if len(qsos_list) >= 20:
+                    try: await self._backup_before("import", 600)
+                    except BackupError as _e: print(f"[backup] before import: {_e}", flush=True)
                 result = await asyncio.to_thread(
                     qso_db.add_qsos_bulk, uid, qsos_list)
                 return 200, {"ok": True, "inserted": result["inserted"],
@@ -5317,8 +5519,7 @@ class App:
                                         or user.get("username", ""))
                 qso = qso_db.add_qso(uid, body)
                 # Push to CloudLog if configured
-                asyncio.ensure_future(self._cloudlog_push_qso(uid, qso))
-                asyncio.ensure_future(self._clublog_push_qso(uid, qso))
+                self._upload_qso(uid, qso)
                 # Live-update the automation mini-log (WSJT-X page) - the
                 # same broadcast as on auto-save from the automation (see
                 # "QSO SAVED to the log" in _process_auto_qso) - one
@@ -5411,10 +5612,26 @@ class App:
                 # (found via the looplag detector: the stack pointed at
                 # qso_db.worked_calls). The query is offloaded to a thread
                 # so SQLite doesn't freeze asyncio (audio, pings).
+                # mine=1: only the logged-in operator's own log, also for an
+                # admin (new-country badges, newones.js).
+                _mine = query.get("mine")
                 calls = await asyncio.to_thread(
-                    qso_db.worked_calls, uid, is_admin_user)
+                    qso_db.worked_calls, uid, is_admin_user and not _mine)
                 return 200, {"calls": calls}
             except Exception as e:
+                return 500, {"error": str(e)}
+
+        if p == "/api/qsolog/stats" and method == "GET":
+            f = {k: (v[0] if isinstance(v, list) else v) for k, v in query.items()}
+            f = {k: v for k, v in f.items() if v and k in
+                 ("from", "to", "call", "band", "mode", "user_id")}
+            filter_uid = f.pop("user_id", None)
+            my_grid = (user.get("locator") or self.cfg.get("stationLocator") or LOCATOR or "")
+            try:
+                return 200, await asyncio.to_thread(
+                    qso_db.stats, uid, is_admin_user, filter_uid, my_grid, **f)
+            except Exception as e:
+                import traceback; traceback.print_exc()
                 return 500, {"error": str(e)}
 
         if p.startswith("/api/qsolog/export") and method == "GET":
@@ -5495,6 +5712,10 @@ class App:
             if method == "DELETE":
                 if not self._has_perm(uid, role, "log"):
                     return 403, {"ok": False, "error": "Brak uprawnien (log QSO)"}
+                try:
+                    await self._backup_before("delete", 3600)
+                except BackupError as _e:
+                    return 500, {"error": f"QSO nie zostalo skasowane - nie udalo sie zrobic kopii: {_e}"}
                 ok = qso_db.delete_qso(uid, qso_id, is_admin=is_admin_user)
                 return (200, {"ok": True}) if ok else (404, {"error": "QSO nie znalezione"})
 
@@ -5910,7 +6131,7 @@ class App:
                             # (automatic, not user-driven): 'ping' (client
                             # heartbeat, every 30s) and 'subscribe' (sent
                             # once on connect/reconnect).
-                            if t not in ("ping", "subscribe"):
+                            if t not in ("ping", "subscribe", "ptt_keep"):
                                 self.touch_activity(uid)
                             await self._ws_msg(data, ws, role)
                     except Exception as e:
@@ -5962,7 +6183,8 @@ class App:
             # took the radio away from an operator who never left. Now the
             # release waits a grace period and is skipped if they're back.
             if uid and not still_online and (
-                    self.radio_lock["user_id"] == uid or uid == self._ft8_rx_owner_uid):
+                    self.radio_lock["user_id"] == uid or uid == self._ft8_rx_owner_uid
+                    or uid == self._autoqso_uid):
                 asyncio.ensure_future(self._release_after_disconnect_grace(uid))
             # CW decoder viewer cleanup: a disconnect (logout, closed tab) must
             # drop this client from the viewer set, exactly like closing the
@@ -6012,6 +6234,8 @@ class App:
                                       "online": self._online_users_state(), **_st})
         elif uid == self._ft8_rx_owner_uid and self._ft8_rx_enabled:
             await self._stop_wsjtx_auto("rozłączenie sesji")
+        # An admin can transmit without holding the radio - stop that too.
+        await self._stop_unattended_tx(uid)
 
     async def com_bridge_ws_handler(self, request: web.Request) -> web.WebSocketResponse:
         """
@@ -6342,12 +6566,178 @@ class App:
                 "enabledFeatures": self._get_enabled_features(rig_id),
                 "enabledDynamic": self._get_enabled_dynamic(rig_id)}
 
+    # ── Upload queue to Cloudlog / ClubLog ────────────────
+    # Every saved QSO is first noted in the database (qso_db.upload_*) and
+    # crossed out only when the service has accepted it, so a network
+    # failure or a server restart no longer loses the upload.
+    _UPLOAD_WAIT = (60, 300, 900, 3600, 10800)   # s between attempts
+    _UPLOAD_GIVE_UP = 7 * 86400
+
+    @staticmethod
+    def _upload_state(status: int) -> str:
+        """done / rejected (will never be accepted) / login (wrong key or
+        password - wait until the user fixes it; ClubLog blocks servers that
+        keep retrying after 403) / retry (temporary)."""
+        if status in (200, 201): return "done"
+        if status in (401, 403): return "login"
+        if 400 <= status < 500 and status not in (404, 408, 429): return "rejected"
+        return "retry"
+
+    def _upload_qso(self, uid, qso: dict):
+        """A QSO was just saved: queue it for the services this operator uses."""
+        try:
+            u = self.find_user_by_id(uid) or {}
+            cl, cb = u.get("cloudlog") or {}, u.get("clublog") or {}
+            todo = []
+            if cl.get("url") and cl.get("apiKeyQso"): todo.append("cloudlog")
+            if (cb.get("email") and cb.get("password") and cb.get("callsign")
+                    and self.cfg.get("clublogApiKey")): todo.append("clublog")
+            for s in todo:
+                qso_db.upload_add(uid, qso["id"], s, time.time())
+            if todo:
+                self._upload_task = asyncio.ensure_future(self._upload_tick())
+        except Exception as e:
+            print(f"[upload] queue error: {e}", flush=True)
+
+    async def _upload_loop(self):
+        await asyncio.sleep(30)
+        while True:
+            await self._upload_tick()
+            await asyncio.sleep(30)
+
+    async def _upload_tick(self):
+        async with self._upload_lock:
+            skip = set()
+            for row in await asyncio.to_thread(qso_db.upload_due, time.time()):
+                uid, service = row["user_id"], row["service"]
+                if (uid, service) in skip:
+                    continue
+                qso = await asyncio.to_thread(qso_db.get_qso, uid, row["qso_id"])
+                if not qso:                      # deleted in the meantime
+                    await asyncio.to_thread(qso_db.upload_done, row, False)
+                    continue
+                push = self._cloudlog_push_qso if service == "cloudlog" else self._clublog_push_qso
+                state, text = await push(uid, qso)
+                name = "Cloudlog" if service == "cloudlog" else "ClubLog"
+                if state == "retry" and time.time() - row["created"] > self._UPLOAD_GIVE_UP:
+                    state = "rejected"
+                if state == "done":
+                    await asyncio.to_thread(qso_db.upload_done, row)
+                elif state == "rejected":
+                    await asyncio.to_thread(qso_db.upload_done, row, False)
+                    await self._toast_user(uid, f"⚠ {name}: QSO z {qso.get('call', '?')} nie zostało przyjęte ({text})")
+                elif state == "login":
+                    skip.add((uid, service))
+                    await asyncio.to_thread(qso_db.upload_later, row, qso_db.UPLOAD_HELD)
+                    await self._toast_user(uid, f"⚠ {name}: błędne dane logowania — QSO czekają na wysłanie, popraw je w USTAWIENIACH")
+                else:
+                    skip.add((uid, service))
+                    wait = self._UPLOAD_WAIT[min(row["tries"], len(self._UPLOAD_WAIT) - 1)]
+                    await asyncio.to_thread(qso_db.upload_later, row, time.time() + wait)
+
+    async def _toast_user(self, uid, text: str, level: str = "warning"):
+        for ws, o in list(self.online_users.items()):
+            if o.get("user_id") == uid:
+                try: await ws.send_json({"type": "toast", "level": level, "msg": text})
+                except Exception: pass
+
+    # ── Automatic backup (auto_backup.py) ──────────────────────────────
+    async def _backup_loop(self):
+        await asyncio.sleep(60)
+        while True:
+            wait = 600
+            try:
+                n = await asyncio.to_thread(qso_db.rescue_import)
+                if n:
+                    print(f"[qso_db] {n} rescued QSO(s) put back in the log", flush=True)
+                if await asyncio.to_thread(self._backup.daily_due):
+                    before = await asyncio.to_thread(self._backup.list)
+                    res = await asyncio.to_thread(self._backup.snapshot, "daily")
+                    warn = self._backup.shrink_warning(before, res["qso"])
+                    if warn:
+                        await self._admin_alert("log", *warn)
+            except BackupError as e:
+                wait = 3600
+                await self._admin_alert("backup", f"Nie udało się zrobić kopii logu QSO: {e}",
+                                        f"Could not make a copy of the QSO log: {e.en}")
+            except Exception as e:
+                print(f"[backup] error: {e}", flush=True)
+            await asyncio.sleep(wait)
+
+    async def _merge_log(self, rows: list):
+        """Add contacts from a backup to the log - never replacing anything;
+        the same duplicate check as ADIF import skips those already there.
+        Returns (added, already there, unusable)."""
+        by_uid = {}
+        for row in rows:
+            if isinstance(row, dict) and row.get("user_id"):
+                by_uid.setdefault(str(row["user_id"]), []).append(row)
+        ins = dup = bad = 0
+        for u, r in by_uid.items():
+            res = await asyncio.to_thread(qso_db.add_qsos_bulk, u, r)
+            ins += res["inserted"]; dup += res["duplicates"]; bad += res["skipped"]
+        return ins, dup, bad
+
+    async def _backup_before(self, reason: str, max_age: float = 0):
+        """Copy before something that changes the log on a large scale.
+        max_age: a copy of the same kind this fresh (s) is good enough."""
+        if max_age and time.time() - getattr(self, "_backup_t", {}).get(reason, 0) < max_age:
+            return
+        await asyncio.to_thread(self._backup.snapshot, reason)
+        self._backup_t = {**getattr(self, "_backup_t", {}), reason: time.time()}
+
+    async def _cty_loop(self):
+        await asyncio.sleep(120)
+        while True:
+            wait = 6 * 3600
+            try:
+                if self._cty.due() and await asyncio.to_thread(self._cty.update):
+                    print(f"[cty] new country list {self._cty.version}", flush=True)
+            except Exception as e:           # no internet / bad file - the old list stays
+                print(f"[cty] update failed, keeping {self._cty.version}: {type(e).__name__} {e}", flush=True)
+            await asyncio.sleep(wait)
+
+    # ── Closing on request of the installer ────────────────────────────
+    async def _stop_request_loop(self):
+        """The installer creates DATA/stop.request: end any transmission,
+        close the log and exit, so the update never cuts us off halfway."""
+        f = DATA / "stop.request"
+        try: f.unlink()                      # left over from an earlier update
+        except OSError: pass
+        while True:
+            await asyncio.sleep(1)
+            if f.exists():
+                break
+        print("[stop] the installer asked to close the program", flush=True)
+        try:
+            await asyncio.wait_for(self._quiet_down(), 8)
+        except Exception as e:
+            print(f"[stop] {type(e).__name__}: {e}", flush=True)
+        try: await asyncio.wait_for(asyncio.to_thread(qso_db.close), 5)
+        except Exception as e: print(f"[stop] log: {type(e).__name__} {e}", flush=True)
+        try: f.unlink()
+        except OSError: pass
+        print("[stop] closed", flush=True)
+        __import__("os")._exit(0)
+
+    async def _quiet_down(self):
+        self._stop_cq_calling()
+        self._autoqso_tx_seq += 1
+        self._tune_stop = True
+        self._vk_abort = True
+        if self.rig.ptt:
+            await self._drop_ptt("aktualizacja serwera")
+        await self.hub.broadcast({"type": "toast", "msg": "Serwer jest wyłączany na czas aktualizacji"})
+        while self._ft8_tx_lock.locked() or getattr(self.rig, "ptt_off_pending", False):
+            await asyncio.sleep(0.2)         # ends with VFO restored and the radio on RX
+
     async def _clublog_push_qso(self, user_id: str, qso: dict):
         """Real-time upload of one QSO to ClubLog (2026-11-14), if the
         operator filled in their ClubLog account in SETTINGS and the admin
         entered the server's ClubLog API key. ClubLog's realtime.php takes
         one ADIF record per request; the answer (OK / duplicate / error) is
-        kept per user and shown in SETTINGS."""
+        kept per user and shown in SETTINGS. Returns (state, text) - see
+        _upload_state."""
         try:
             u = self.find_user_by_id(user_id) or {}
             cb = u.get("clublog", {}) or {}
@@ -6356,7 +6746,7 @@ class App:
             call = (cb.get("callsign") or "").strip().upper()
             key = decrypt_secret(self.cfg.get("clublogApiKey", ""))
             if not (email and pw and call and key):
-                return
+                return "done", ""
             import aiohttp as _aiohttp
             form = {"email": email, "password": pw, "callsign": call,
                     "adif": qso_to_adif(qso), "api": key}
@@ -6365,12 +6755,15 @@ class App:
                                      timeout=_aiohttp.ClientTimeout(total=10)) as resp:
                     txt = (await resp.text()).strip()[:120]
                     _ok = resp.status == 200
+                    _st = self._upload_state(resp.status)
             _msg = f"{qso.get('call', '?')}: {txt or ('HTTP ' + str(resp.status))}"
             self._clublog_last[user_id] = {"epoch": time.time(), "ok": _ok, "msg": _msg}
             print(f"[clublog] {_msg}", flush=True)
+            return _st, txt or f"HTTP {resp.status}"
         except Exception as e:
-            self._clublog_last[user_id] = {"epoch": time.time(), "ok": False, "msg": str(e)}
-            print(f"[clublog] upload error: {e}", flush=True)
+            self._clublog_last[user_id] = {"epoch": time.time(), "ok": False, "msg": str(e) or type(e).__name__}
+            print(f"[clublog] upload error: {type(e).__name__} {e}", flush=True)
+            return "retry", str(e)
 
     async def _cloudlog_push_qso(self, user_id: str, qso: dict):
         """
@@ -6383,12 +6776,12 @@ class App:
         """
         try:
             u = self.find_user_by_id(user_id)
-            if not u: return
+            if not u: return "done", ""
             cl = (u or {}).get("cloudlog", {})
             url     = cl.get("url", "").rstrip("/")
             api_key = decrypt_secret(cl.get("apiKeyQso", ""))
             station = cl.get("stationId", 1)
-            if not url or not api_key: return
+            if not url or not api_key: return "done", ""
             # Don't duplicate /index.php if the user already typed it
             base = url[:-10].rstrip("/") if url.endswith("/index.php") else url
 
@@ -6418,7 +6811,7 @@ class App:
                         if isinstance(rdata, dict) and rdata.get("status") == "failed":
                             print(f"[cloudlog] {qso.get('call')}: rejected — "
                                   f"{rdata.get('reason', '?')}", flush=True)
-                            return
+                            return "rejected", str(rdata.get("reason", "?"))[:120]
                         print(f"[cloudlog] {qso.get('call')} sent OK", flush=True)
                         # Save the Cloudlog ID if one was returned
                         cl_id = ""
@@ -6430,11 +6823,14 @@ class App:
                                     self._save_cloudlog_id, qso["id"], str(cl_id))
                             except Exception:
                                 pass
+                        return "done", ""
                     else:
                         print(f"[cloudlog] {qso.get('call')}: HTTP {resp.status} "
                               f"— {txt[:100]}", flush=True)
+                        return self._upload_state(resp.status), f"HTTP {resp.status}"
         except Exception as e:
-            print(f"[cloudlog] push QSO error: {e}", flush=True)
+            print(f"[cloudlog] push QSO error: {type(e).__name__} {e}", flush=True)
+            return "retry", str(e)
 
     def _save_cloudlog_id(self, qso_id: str, cloudlog_id: str):
         """Save the Cloudlog ID against the QSO (sync - called via to_thread)."""
@@ -7074,6 +7470,12 @@ class App:
             await ws.send_json({"type": "pong", "t": msg.get("t", 0)})
             return
 
+        if t == "ptt_keep":
+            # Sent every 2 s by the page that keyed PTT - see _tx_guard_tick.
+            if not self._ptt_keep(uid, ws):
+                await ws.send_json({"type": "ptt", "ptt": bool(self.rig.ptt)})
+            return
+
         if t == "voice_play":
             try:
                 _slot = int(msg.get("slot", 0))
@@ -7380,6 +7782,8 @@ class App:
                         "level": "error"})
                     return
             self.rig.ptt = bool(msg.get("ptt"))
+            self._ptt_owner = ({"ws": ws, "uid": uid, "keep": None, "gone": None}
+                               if self.rig.ptt else None)
             if not self.rig.sim:
                 # Note on USB audio on the IC-7300: audio from USB only
                 # modulates when the radio is in DATA mode (USB-D) - this
@@ -7935,6 +8339,7 @@ class App:
             # Stops periodic CQ and the current transmission.
             print("[ft8] ft8_tx_stop - stopping TX and CQ")
             self._ft8_tx_abort = True
+            self._tune_stop = True
             self._stop_cq_calling()
             # ALSO stop the QSO automation engine, not just the physical TX
             # — without this, HALT only interrupted the current audio
@@ -7980,7 +8385,10 @@ class App:
             duration = float(msg.get("duration", 10.0))
             duration = max(1.0, min(30.0, duration))
             tone_hz = float(msg.get("tone", 1500.0))
-            asyncio.ensure_future(self._start_tune(duration, tone_hz))
+            if not self._is_band_allowed():
+                await ws.send_json({"type": "toast", "msg": "⛔ TX zablokowany — pasmo niedozwolone przez admina", "level": "error"})
+                return
+            self._tune_task = asyncio.ensure_future(self._start_tune(duration, tone_hz, ws))
 
         elif t == "ft8_tune_stop":
             self._tune_stop = True
@@ -9611,7 +10019,7 @@ class App:
                      getattr(self, "_call_grid_cache", {}).get(
                          (self._qso_engine.partner_call or "").upper(), ""))
             if _uid:
-                _saved = qso_db.add_qso(_uid, {
+                _new = {
                     "call": self._qso_engine.partner_call,
                     "qso_date": _start_dt.strftime("%Y%m%d"),
                     "time_on": _start_dt.strftime("%H%M%S"),
@@ -9625,7 +10033,16 @@ class App:
                     "my_call": self._qso_engine.my_call or "",
                     "my_gridsquare": self._qso_engine.my_grid or "",
                     "source": "auto",
-                })
+                }
+                try:
+                    _saved = qso_db.add_qso(_uid, _new)
+                except Exception:
+                    # Never lose a contact: kept in a text file and put into
+                    # the log later (_backup_loop -> qso_db.rescue_import)
+                    qso_db.rescue_qso(_uid, _new)
+                    await self._toast_user(_uid, f"⚠ Nie udało się zapisać QSO z {_new['call']} do bazy — "
+                                                 f"zachowane w pliku, serwer dopisze je do logu", "error")
+                    raise
                 print(f"[autoqso] QSO SAVED to log: "
                       f"{self._qso_engine.partner_call} {_band} "
                       f"{self._ft8_decode_mode}")
@@ -9637,8 +10054,7 @@ class App:
                 # writing the QSO itself on "73") never did —
                 # QSOs made via auto-answer never reached
                 # CloudLog, only ones added by hand.
-                asyncio.ensure_future(self._cloudlog_push_qso(_uid, _saved))
-                asyncio.ensure_future(self._clublog_push_qso(_uid, _saved))
+                self._upload_qso(_uid, _saved)
             else:
                 print("[autoqso] WARNING: no operator uid - "
                       "QSO NOT auto-saved", flush=True)
@@ -10261,6 +10677,8 @@ class App:
                 try:
                     await self.rig.set_power(value)
                     self._rig_power_on = value
+                    if not value:
+                        self.rig.ptt_off_pending = False   # powered off = not transmitting
                     # Broadcast under the name 'power_state' (the frontend
                     # listens for this!). It used to be 'rig_power' - a
                     # different name - the message got lost and other
@@ -10812,6 +11230,8 @@ Panel www &#8594; <b>&#127908; TX mikrofon</b> przed nadawaniem FT8
             fpath.relative_to(PUBLIC.resolve())
         except ValueError:
             fpath = PUBLIC / "index.html"
+        if path == "/js/cty_data.js":
+            fpath = self._cty.path           # the shipped or the downloaded list
 
         if fpath.is_file():
             ext  = fpath.suffix.lower()

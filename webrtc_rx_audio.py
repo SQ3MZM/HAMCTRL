@@ -34,12 +34,31 @@ unlike ham_audio.exe's Rust path which encodes once and fans out the same
 bytes to every WS client) - see App._log_rx_webrtc_listeners for the
 listener-count/CPU log line used to measure how this scales in practice.
 """
-import asyncio, fractions
+import asyncio, fractions, time
 from aiortc import RTCPeerConnection, RTCSessionDescription, RTCConfiguration, RTCIceServer
+from aiortc.codecs.opus import OpusEncoder
 from aiortc.mediastreams import MediaStreamTrack
 from webrtc_audio import _stun_url, add_ice_candidate_to_pc
 
 OPUS_RATE = 48000
+# After the radio powers on, its sound card drops out in many short gaps for
+# ~10 s; with 0.20 s they added up to 200-350 ms of delay.
+_LATE_S  = 0.08   # audio later than this is skipped, not delivered late
+_AHEAD_S = 0.06   # more audio than real time = leftover backlog, drop it
+
+
+class _LiveOpusEncoder(OpusEncoder):
+    """aiortc's Opus encoder holds one frame back. After a skip to live (see
+    _RxAudioTrack._next_live_chunk) it would first send that held frame with
+    its old timestamp - a single packet that late is enough to make the
+    browser raise its delay for ~20 s. Drop it."""
+    _end_pts = None
+
+    def encode(self, frame, force_keyframe=False):
+        skipped = self._end_pts is not None and frame.pts > self._end_pts
+        self._end_pts = frame.pts + frame.samples
+        payloads, timestamp = super().encode(frame, force_keyframe)
+        return ([], None) if skipped else (payloads, timestamp)
 
 
 class _RxAudioTrack(MediaStreamTrack):
@@ -58,6 +77,41 @@ class _RxAudioTrack(MediaStreamTrack):
         self._rate = getattr(audio_stream, "_rx_rate", None) or OPUS_RATE
         self._timestamp = 0
         self._recv_count = 0
+        self._clock0 = None
+        self._skips = 0
+
+    async def _next_live_chunk(self):
+        """Next PCM chunk, keeping the stream LIVE.
+
+        After a stall (server busy, or the radio's USB sound card hiccuping
+        while the radio powers on) the audio held up during the stall used
+        to go out in one burst. The browser queued it all and took it for a
+        bad link: 500-1000 ms delay that shrank very slowly. Audio that late
+        is useless in a QSO, so skip it: move the timestamp to "now" and
+        drop the rest of the backlog.
+
+        _clock0 = wall-clock time of timestamp 0. It follows the sound
+        card's own clock slowly, so ordinary clock drift never causes a
+        skip; pts stay exactly uniform except at a skip."""
+        dropping = False
+        while True:
+            pcm = await self._queue.get()
+            now = time.monotonic()
+            if self._clock0 is None:
+                self._clock0 = now
+            ahead = self._timestamp / self._rate - (now - self._clock0)
+            if ahead < -_LATE_S:
+                self._timestamp = int((now - self._clock0) * self._rate)
+                self._skips += 1
+                if self._skips <= 5 or self._skips % 50 == 0:
+                    print(f"[webrtc-rx] audio was {-ahead * 1000:.0f} ms late - "
+                          f"skipped to live (#{self._skips})", flush=True)
+                return pcm
+            if ahead > (0.02 if dropping else _AHEAD_S):
+                dropping = True
+                continue
+            self._clock0 -= ahead * 0.001
+            return pcm
 
     async def recv(self):
         # DIAGNOSTIC (2026-08-24): reported live - the connection reaches
@@ -93,7 +147,7 @@ class _RxAudioTrack(MediaStreamTrack):
                 # seconds to shrink after every page load. Start live instead.
                 while not self._queue.empty():
                     self._queue.get_nowait()
-            pcm = await self._queue.get()
+            pcm = await self._next_live_chunk()
             frame = av.AudioFrame(format="s16", layout="mono", samples=len(pcm) // 2)
             frame.planes[0].update(pcm)
             frame.sample_rate = self._rate
@@ -148,7 +202,13 @@ class WebRTCAudioSender:
         loop = asyncio.get_running_loop()
         track = _RxAudioTrack(self._audio_stream, loop)
         self._track = track
-        pc.addTrack(track)
+        sender = pc.addTrack(track)
+        # aiortc has no public way to supply an encoder; it only creates its
+        # own when this private attribute is still None.
+        if hasattr(sender, "_RTCRtpSender__encoder"):
+            sender._RTCRtpSender__encoder = _LiveOpusEncoder()
+        else:
+            print("[webrtc-rx] aiortc changed - using its standard Opus encoder", flush=True)
 
         @pc.on("connectionstatechange")
         async def on_state_change():

@@ -146,11 +146,14 @@ window.DXCluster = (function() {
     const fMode = document.getElementById('dx-filter-mode')?.value || '';
     const fCall = (document.getElementById('dx-filter-call')?.value || '').toUpperCase().trim();
 
+    const onlyNew = !!document.getElementById('dx-filter-new')?.checked;
+
     // Newest at the top
     const filtered = _spots.slice().reverse().filter(s => {
       if (fBand && s.band !== fBand) return false;
       if (fMode && s.mode !== fMode) return false;
       if (fCall && !s.call.includes(fCall) && !s.spotter.includes(fCall)) return false;
+      if (onlyNew && !window.NewOnes?.status(s.call, s.band)) return false;
       return true;
     });
 
@@ -190,7 +193,7 @@ window.DXCluster = (function() {
         <tr style="font-family:var(--mono);font-size:11px;${isNew?'background:rgba(var(--green-rgb),0.05);':''}">
           <td style="color:var(--dim);font-size:9px;">${_escapeHtml(s.utc || ageStr)}</td>
           <td style="color:var(--amber);font-weight:600;">${mhz}</td>
-          <td style="color:var(--green);font-weight:700;letter-spacing:1px;">${_escapeHtml(s.call)}</td>
+          <td style="color:var(--green);font-weight:700;letter-spacing:1px;white-space:nowrap;">${window.DXCC?.lookup?.(s.call)?.flag || ''} ${_escapeHtml(s.call)} ${window.NewOnes?.badge(s.call, s.band) || ''}</td>
           <td style="color:${bColor};font-weight:600;">${s.band}</td>
           <td style="color:var(--fg);">${s.mode}</td>
           <td style="color:var(--dim);">${_escapeHtml(s.comment || '')}</td>

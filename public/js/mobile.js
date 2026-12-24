@@ -169,7 +169,7 @@ function connect() {
   ws.onmessage = (e) => {
     if (typeof e.data !== 'string') return; // ignore any binary (audio) frames — never enabled, but be defensive
     let msg;
-    try { msg = JSON.parse(e.data); } catch (err) { return; }
+    try { msg = SrvMsg.tr(JSON.parse(e.data)); } catch (err) { return; }
     handleMessage(msg);
     // Reuse desktop's own FT8/CW logic verbatim (see file header) instead
     // of a parallel implementation here.
@@ -212,7 +212,14 @@ function forwardToRadioFunctions(msg) {
   }
 }
 
+// While WE hold PTT, tell the server every 2 s that we're still here (see ws.js).
+let _pttKeepTimer = null;
+function _pttKeep(on) {
+  clearInterval(_pttKeepTimer);
+  _pttKeepTimer = on ? setInterval(() => wsSend({ type: 'ptt_keep' }), 2000) : null;
+}
 function wsSend(obj) {
+  if (obj && obj.type === 'ptt') _pttKeep(!!obj.ptt);
   if (ws && ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify(obj));
 }
 // Installs the REAL sender for wsjtx.js/cw.js's bare `WS.send(...)` calls —
@@ -285,6 +292,7 @@ function handleMessage(msg) {
       break;
     case 'ptt':
       S.ptt = !!msg.ptt; renderPTT();
+      if (!msg.ptt) _pttKeep(false);
       // See ws.js's 'ptt' case for why - any real TX (manual or automatic
       // FT8/Hound) counts as proof of presence for the FT8 safety timer.
       if (msg.ptt) window.FT8Timer?.reset();
@@ -317,6 +325,9 @@ function handleMessage(msg) {
       break;
     case 'radio_request_rejected':
       window.OpPanel?.handleRejected?.(msg);
+      break;
+    case 'audio_warning':
+      showToast('🔊 ' + (msg.msg || ''), 'error');
       break;
     case 'toast':
       showToast(msg.msg || msg.message || '', msg.level);

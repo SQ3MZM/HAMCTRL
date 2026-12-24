@@ -11,6 +11,11 @@ config.json
 *.db-wal
 *.db-shm
 qso.db*
+backups/
+qso_rescue*
+stop.request
+/cty_data.js
+/cty_check.txt
 # TLS / certificates / keys
 *.pem
 *.key

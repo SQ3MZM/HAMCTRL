@@ -346,6 +346,7 @@ body::after {
   <div class="version">HAM RADIO CTRL · Franek (Claude.ai) &amp; SQ3MZM Tom</div>
 </div>
 
+<script src="js/srvmsg.js?v=202612280200"></script>
 <script>
   // Ustawia window.__HAM_INITIAL_LANG__ z jezyka domyslnego instalacji
   // (wybranego w instalatorze - patrz HAMCTRL-installer.iss), zanim
@@ -529,7 +530,7 @@ async function doLogin(e) {
     const r = await fetch('/api/auth/login', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ username: user, password: pass }),
+      body: JSON.stringify({ username: user, password: pass, lang: _loginLang }),
     });
     const res = await r.json();
 

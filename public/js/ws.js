@@ -518,7 +518,7 @@ function connect() {
       return;
     }
     try {
-      const msg = JSON.parse(e.data);
+      const msg = SrvMsg.tr(JSON.parse(e.data));
       handleMessage(msg);
     } catch(err) {
       console.warn('[ws] Parse error:', err);
@@ -537,6 +537,14 @@ function _syncTxMicButton(active) {
   btn.textContent      = active ? '⏹ Zatrzymaj TX mikrofon' : '🎤 Nadawanie TX — mikrofon';
   btn.style.color      = active ? 'var(--red)' : 'var(--dim)';
   btn.style.borderColor = active ? 'var(--red)' : 'rgba(var(--red-rgb),0.3)';
+}
+
+// While WE hold PTT, tell the server every 2 s that we're still here. If
+// this page freezes or the link dies, the server unkeys the radio.
+let _pttKeepTimer = null;
+function _pttKeep(on) {
+  clearInterval(_pttKeepTimer);
+  _pttKeepTimer = on ? setInterval(() => window.WS?.send({ type: 'ptt_keep' }), 2000) : null;
 }
 
 function handleMessage(msg) {
@@ -791,6 +799,7 @@ function handleMessage(msg) {
       break;
     case 'ptt':
       S.ptt = msg.ptt;
+      if (!msg.ptt) _pttKeep(false);
       window.UI?.updatePTT();
       // A real transmission starting (manual SSB/CW/FT8, OR an automatic
       // FT8/Hound auto-QSO cycle deciding on its own to send) is proof the
@@ -819,6 +828,9 @@ function handleMessage(msg) {
       break;
     case 'ovf':
       document.getElementById('ovf-badge')?.style.setProperty('display', msg.value ? 'inline-block' : 'none');
+      break;
+    case 'audio_warning':        // problem with a sound card
+      window.UI?.showToast('🔊 ' + (msg.msg || ''), 'warning');
       break;
     case 'toast':
       window.UI?.showToast(msg.message || msg.msg || '');
@@ -1954,6 +1966,7 @@ window.WS = {
     }, 3000);
   },
   send(data) {
+    if (data && data.type === 'ptt') _pttKeep(!!data.ptt);
     if (ws && ws.readyState === WebSocket.OPEN) {
       ws.send(typeof data === 'string' ? data : JSON.stringify(data));
     }

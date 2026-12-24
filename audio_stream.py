@@ -117,6 +117,9 @@ class AudioStream:
         self._tx_dec    = None
         self._webm_buf  = b""
         self._pa = None
+        self._pa_lock = threading.RLock()   # open/close/terminate, several threads
+        self.rx_wanted = False              # RX should be running (False after stop_rx)
+        self._rx_retry_th = None
         self.rx_frames = 0; self.tx_frames = 0; self.tx_frames_received = 0
         # Raw PCM buffer for the CW decoder (DeepCW), independent of the
         # waterfall buffers — each is drained on its own cycle by its own consumer.
@@ -155,6 +158,42 @@ class AudioStream:
         if self._pa is None: self._pa = pyaudio.PyAudio()
         return self._pa
 
+    def _rx_retry_loop(self):
+        """The RX sound card is gone or can't be opened: try again every 5 s
+        until it's back (or somebody stops RX / opens it another way)."""
+        while self.rx_wanted and not self.rx_active:
+            time.sleep(self._RX_RETRY_S)
+            with self._pa_lock:
+                if not self.rx_wanted or self.rx_active:
+                    return
+                # PortAudio only sees cards present when it was initialised,
+                # so a re-plugged card needs a fresh instance. That closes
+                # every stream - never do it during a transmission.
+                if self._pa is not None and not self.tx_active:
+                    try: self._pa.terminate()
+                    except Exception: pass
+                    self._pa = None
+                self._open_rx(self.rx_device, strict=True)
+
+    def _start_rx_retry(self):
+        if self._rx_retry_th and self._rx_retry_th.is_alive():
+            return
+        print(f"[audio] RX card unavailable - retrying every {self._RX_RETRY_S:.0f} s")
+        self._rx_retry_th = threading.Thread(target=self._rx_retry_loop, daemon=True, name="audio-rx-retry")
+        self._rx_retry_th.start()
+
+    _RX_RETRY_S = 5.0
+
+    def _has_input(self, name):
+        pa = self._pa_inst()
+        for i in range(pa.get_device_count()):
+            try:
+                info = pa.get_device_info_by_index(i)
+                if info.get("maxInputChannels", 0) > 0 and name.lower() in info.get("name", "").lower():
+                    return True
+            except Exception: continue
+        return False
+
     def _dev_info(self, name, is_input):
         pa = self._pa_inst()
         if name:
@@ -175,10 +214,21 @@ class AudioStream:
 
     def start_rx(self, device=None, bitrate=24000):
         if not _PA: return False
-        if self.rx_active: self.stop_rx()
+        with self._pa_lock:
+            self.rx_wanted = True
+            ok = self._open_rx(device)
+        if not ok: self._start_rx_retry()
+        return ok
+
+    def _open_rx(self, device, strict=False):
+        """strict (recovery): the configured card or nothing - never the
+        system default, which may be the server room's microphone."""
+        if self.rx_active or self._rx_stream: self._close_rx()
+        self.rx_device = device
         try:
+            if strict and device and not self._has_input(device):
+                return False
             pa = self._pa_inst(); idx, info = self._dev_info(device, True)
-            self.rx_device = device
             native_rate = int(info.get("defaultSampleRate", OPUS_RATE))
             native_ch   = min(int(info.get("maxInputChannels", 1)), 2)
             try:
@@ -201,6 +251,11 @@ class AudioStream:
             print(f"[audio] RX error: {e}"); self.rx_active = False; return False
 
     def stop_rx(self):
+        self.rx_wanted = False
+        with self._pa_lock:
+            self._close_rx()
+
+    def _close_rx(self):
         self.rx_active = False
         if self._rx_stream:
             try: self._rx_stream.stop_stream(); self._rx_stream.close()
@@ -214,7 +269,8 @@ class AudioStream:
         browser<->Rust WS (see CLAUDE.md), this loop feeds ONLY the CW
         decoder (DeepCW) and the waterfall preview."""
         log_n = int(OPUS_RATE / OPUS_FRAMES * 10)
-        while self.rx_active:
+        me = threading.current_thread()
+        while self.rx_active and self._rx_thread is me:   # one reader per stream
             try:
                 raw = self._rx_stream.read(self._rx_frames, exception_on_overflow=False)
                 self._rx_fail_count = 0
@@ -289,12 +345,15 @@ class AudioStream:
                     self._rx_fail_count = 0
                     dev = self.rx_device
                     print(f"[audio] RX device unresponsive — reopening '{dev or 'default'}'")
-                    # start_rx() sees rx_active still True and calls
-                    # stop_rx() itself first - that's what actually closes
-                    # THIS (broken) stream before opening the new one, so
-                    # don't clear rx_active here or stop_rx() would skip it
-                    # and leak the old PyAudio stream handle.
-                    self.start_rx(dev)
+                    # _open_rx() closes THIS (broken) stream first, then opens
+                    # the card again; if it's not there yet, the retry thread
+                    # keeps trying (it used to give up after one attempt).
+                    with self._pa_lock:
+                        if self._rx_thread is not threading.current_thread():
+                            return          # RX was restarted meanwhile
+                        ok = self.rx_wanted and self._open_rx(dev, strict=True)
+                    if self.rx_wanted and not ok:
+                        self._start_rx_retry()
                     return
                 time.sleep(0.1)
             except Exception as e:
@@ -350,6 +409,10 @@ class AudioStream:
 
     def start_tx(self, device=None):
         if not _PA: return False
+        with self._pa_lock:
+            return self._open_tx(device)
+
+    def _open_tx(self, device):
         if self.tx_active: self.stop_tx()
         try:
             pa = self._pa_inst(); idx, info = self._dev_info(device, False)

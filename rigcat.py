@@ -85,6 +85,8 @@ class RigCAT:
         self.mode      = "USB"
         self.bw        = 2400
         self.ptt       = False
+        self.ptt_keyed = False        # rigctld confirmed PTT ON and not yet OFF
+        self.ptt_off_pending = False  # PTT OFF not confirmed - webapp keeps retrying
         self.split     = False
         self.freq_b    = 14074000
         self.s_meter   = 0.0
@@ -295,7 +297,15 @@ class RigCAT:
 
     async def set_ptt(self, on: bool):
         if self.sim: self.ptt = on; return
-        await self._cmd(f"T {1 if on else 0}"); self.ptt = on
+        try:
+            await self._cmd(f"T {1 if on else 0}")
+        except Exception:
+            self.ptt = False
+            if on or self.ptt_keyed:
+                self.ptt_off_pending = True
+            raise
+        self.ptt = self.ptt_keyed = on
+        self.ptt_off_pending = False
 
     # ── CW keying via DTR/RTS ────────────────────────────────────────────
     # Mirrors civ.py's DTR/RTS keyer (same Morse table/timing, same

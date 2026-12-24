@@ -1543,7 +1543,7 @@ html[data-mode="light"] .wj-h-split-grip { background: rgba(0,0,0,0.3); }
      byly za duze na realna tresc (dluzsze prawdziwe znaki/lokatory/raporty
      niz testowe skroty) - zmniejszone kolumny Grid/Country/czas/dB/DT/Freq,
      zwezony gap i font, zeby oddac wiecej miejsca kolumnie Message (1fr). */
-  display: grid; grid-template-columns: 50px 38px 38px 48px 1fr 42px 44px;
+  display: grid; grid-template-columns: 50px 38px 38px 48px 1fr 42px 62px;
   column-gap: 5px; padding: 4px 8px;
   background: var(--wj-card-sub); border-bottom: 1px solid var(--wj-border);
   font-family: var(--mono); font-size: 10px; color: var(--wj-text-dim);
@@ -1565,7 +1565,7 @@ html[data-mode="light"] .wj-h-split-grip { background: rgba(0,0,0,0.3); }
 
 /* Wiersz zdekodowanej stacji */
 .wj-decode-row {
-  display: grid; grid-template-columns: 50px 38px 38px 48px 1fr 42px 44px;
+  display: grid; grid-template-columns: 50px 38px 38px 48px 1fr 42px 62px;
   column-gap: 5px; align-items: center; padding: 3px 8px; line-height: 20px;
   cursor: pointer; border-bottom: 1px solid rgba(255,255,255,0.04);
   font-weight: 600; color: var(--wj-text); font-size: 11.5px;

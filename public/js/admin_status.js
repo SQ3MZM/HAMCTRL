@@ -159,5 +159,56 @@ window.AdminStatus = (function() {
     }
   }
 
-  return { refresh, testCiv, downloadBackup, uploadBackup };
+  // ── Automatic copies (auto_backup.py) ──
+  async function _backups(body) {
+    const r = await fetch('/api/admin/backups', body ? { method: 'POST',
+      headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) } : {});
+    const d = await r.json();
+    if (!r.ok) throw new Error(d.error || 'HTTP ' + r.status);
+    return d;
+  }
+  function _abMsg(text, err) {
+    const el = document.getElementById('ab-status');
+    if (el) { el.textContent = text; el.style.color = err ? 'var(--red)' : 'var(--green)'; }
+  }
+  async function loadBackups() {
+    const box = document.getElementById('ab-list');
+    if (!box) return;
+    try {
+      const d = await _backups();
+      document.getElementById('ab-dir').textContent = d.dir;
+      if (d.error_text) _abMsg('✕ ' + I18n.t('adm_ab_err') + ': ' + SrvMsg.text(d.error_text), true);
+      box.textContent = d.backups.length ? '' : I18n.t('adm_ab_none');
+      for (const b of d.backups) {
+        const t = b.time, row = document.createElement('div');
+        const when = `${t.slice(6, 8)}.${t.slice(4, 6)}.${t.slice(0, 4)} ${t.slice(9, 11)}:${t.slice(11, 13)}`;
+        row.style.cssText = 'display:grid;grid-template-columns:130px 80px 150px 70px auto;gap:8px;align-items:center;padding:3px 0;border-bottom:1px solid var(--border);';
+        for (const s of [when, b.qso + ' QSO', I18n.t('adm_ab_r_' + b.reason), (b.size / 1048576).toFixed(1) + ' MB']) {
+          const c = document.createElement('span'); c.textContent = s; row.appendChild(c);
+        }
+        const btn = document.createElement('button');
+        btn.className = 'admin-btn'; btn.style.justifySelf = 'start';
+        btn.textContent = I18n.t('adm_ab_restore');
+        btn.onclick = () => restoreLog(b.name, when);
+        row.appendChild(btn); box.appendChild(row);
+      }
+    } catch (e) { _abMsg('✕ ' + e.message, true); }
+  }
+  async function backupNow() {
+    _abMsg('…');
+    try { const d = await _backups({ action: 'now' }); _abMsg(`✓ ${I18n.t('adm_ab_made')}: ${d.qso} QSO`); }
+    catch (e) { _abMsg('✕ ' + e.message, true); }
+    loadBackups();
+  }
+  async function restoreLog(name, when) {
+    if (!await window.UI?.confirmModal(I18n.t('adm_ab_confirm').replace('{name}', when), { okLabel: I18n.t('adm_ab_restore') })) return;
+    _abMsg('…');
+    try {
+      const d = await _backups({ action: 'restore', name });
+      _abMsg('✓ ' + I18n.t('adm_ab_done').replace('{n}', d.inserted).replace('{d}', d.duplicates).replace('{s}', d.skipped));
+    } catch (e) { _abMsg('✕ ' + e.message, true); }
+    loadBackups();
+  }
+
+  return { refresh, testCiv, downloadBackup, uploadBackup, loadBackups, backupNow };
 })();
