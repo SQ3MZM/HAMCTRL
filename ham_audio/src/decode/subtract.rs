@@ -2,6 +2,11 @@
 /// from ft8v2/subtractft8.f90 + cwfilter.f90 (WSJT-X/JTDX reference
 /// source, github.com/jtdx-project/jtdx).
 ///
+/// Original code: Copyright (C) 2001-2020 Joe Taylor, K1JT;
+/// Copyright (C) 2016-2020 Igor Chernikov, UA3DJY, and Arvo Järve, ES1JA.
+/// Licensed under the GNU GPL version 3. Modified: translated from Fortran
+/// to Rust and extended to FT4 in 2026.
+///
 /// After a signal decodes successfully, this reconstructs its exact
 /// waveform, coherently estimates its actual (phase, amplitude) by
 /// demodulating the real audio against that reference, low-pass filters

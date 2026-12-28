@@ -9,8 +9,8 @@
 
 A free, self-hosted web application for remote control of an amateur
 radio transceiver — tuning, modes, PTT, rotator, DX cluster, QSO log —
-**plus a complete, independent FT8/FT4 digital-mode engine (decoder and
-encoder) built from scratch, with no dependency on WSJT-X or JTDX.**
+**plus a complete FT8/FT4 digital-mode engine (decoder and
+encoder) built in, with no need to install or run WSJT-X or JTDX.**
 
 Runs on a Windows PC connected to the radio (reference/tested model:
 **Icom IC-7300**) and serves a web UI to any browser on the local network
@@ -33,7 +33,7 @@ person transmits at a time.
 ### Features
 
 - CI-V radio control: VFO A/B, mode, filters, sliders, band scope + waterfall
-- Own FT8/FT4 decoder (Rust, real-time) and encoder (Python) — no WSJT-X/JTDX
+- Own FT8/FT4 decoder (Rust, real-time) and encoder (Python) — no WSJT-X/JTDX installation needed
 - Full auto-QSO engine: Call 1st queue, Hound mode (for working Fox/DXpedition stations), MSHV multistream support
 - CW keyer with a DeepCW audio-to-text assist layer
 - Rotator control (Yaesu GS-232A / SPID protocol)
@@ -88,9 +88,16 @@ which is exactly what this is.) See [LICENSE](LICENSE).
 
 - **The FT8/FT4 protocol** was designed by Joe Taylor, K1JT, and the
   [WSJT-X](https://wsjt.sourceforge.io/wsjtx.html) development team, and
-  published openly. HAMCTRL's decoder and encoder are an independent
-  implementation from that published specification — no WSJT-X/JTDX
-  source code is used anywhere in this project.
+  published openly.
+- **WSJT-X / JTDX source code.** The decoder's signal subtraction
+  (`ham_audio/src/decode/subtract.rs`) is a Rust port of
+  `subtractft8.f90` and `cwfilter.f90` from
+  [JTDX](https://github.com/jtdx-project/jtdx), which is itself derived
+  from WSJT-X. Message packing and unpacking was checked against
+  `packjt77.f90` from the same sources. Copyright (C) 2001-2020 Joe
+  Taylor, K1JT; Copyright (C) 2016-2020 Igor Chernikov, UA3DJY, and Arvo
+  Järve, ES1JA. Licensed under the GNU GPL version 3, which permits
+  combining it with this AGPL-3.0 project.
 - **Icom** for the publicly documented CI-V protocol this project
   controls the radio through.
 - **CW decoding** uses the ONNX model from
@@ -120,8 +127,8 @@ which is exactly what this is.) See [LICENSE](LICENSE).
 
 Darmowa aplikacja webowa do zdalnego sterowania radiostacją
 amatorską — strojenie, tryby pracy, PTT, rotor, DX cluster, log QSO —
-**oraz kompletny, własny tor FT8/FT4 (dekoder i enkoder) napisany od
-zera, bez żadnej zależności od WSJT-X czy JTDX.**
+**oraz kompletny, własny tor FT8/FT4 (dekoder i enkoder), bez
+potrzeby instalowania czy uruchamiania WSJT-X lub JTDX.**
 
 Działa na komputerze z Windows podłączonym do radia (referencyjny,
 przetestowany model: **Icom IC-7300**) i udostępnia panel WWW dowolnej
@@ -144,7 +151,7 @@ systemowi blokady/przejęcia TRX, tak że nadaje zawsze tylko jedna osoba.
 ### Funkcje
 
 - Sterowanie radiem po CI-V: VFO A/B, tryb, filtry, suwaki, scope + wodospad
-- Własny dekoder FT8/FT4 (Rust, czas rzeczywisty) i enkoder (Python) — bez WSJT-X/JTDX
+- Własny dekoder FT8/FT4 (Rust, czas rzeczywisty) i enkoder (Python) — bez instalowania WSJT-X/JTDX
 - Pełna automatyka QSO: kolejka Call 1st, tryb Hound (do pracy ze stacjami Fox/DXpedycjami), obsługa multistream MSHV
 - Klucz CW z warstwą DeepCW (rozpoznawanie CW na tekst wspomagane audio)
 - Sterowanie rotorem (protokół Yaesu GS-232A / SPID)
@@ -200,9 +207,16 @@ HAMCTRL). Zobacz [LICENSE](LICENSE).
 
 - **Protokół FT8/FT4** zaprojektował Joe Taylor, K1JT, wraz z zespołem
   [WSJT-X](https://wsjt.sourceforge.io/wsjtx.html), i opublikował go
-  otwarcie. Dekoder i enkoder w HAMCTRL to niezależna implementacja na
-  podstawie tej opublikowanej specyfikacji — w tym projekcie nie ma ani
-  linijki kodu z WSJT-X/JTDX.
+  otwarcie.
+- **Kod źródłowy WSJT-X / JTDX.** Odejmowanie sygnałów w dekoderze
+  (`ham_audio/src/decode/subtract.rs`) to przeniesione na język Rust
+  pliki `subtractft8.f90` i `cwfilter.f90` z programu
+  [JTDX](https://github.com/jtdx-project/jtdx), który sam wywodzi się
+  z WSJT-X. Pakowanie i rozpakowywanie wiadomości sprawdzono względem
+  pliku `packjt77.f90` z tych samych źródeł. Copyright (C) 2001-2020 Joe
+  Taylor, K1JT; Copyright (C) 2016-2020 Igor Chernikov, UA3DJY, oraz Arvo
+  Järve, ES1JA. Licencja GNU GPL w wersji 3, która pozwala łączyć ten kod
+  z projektem na licencji AGPL-3.0.
 - **Icom** za publicznie udokumentowany protokół CI-V, przez który ten
   projekt steruje radiem.
 - **Dekodowanie CW** korzysta z modelu ONNX z
