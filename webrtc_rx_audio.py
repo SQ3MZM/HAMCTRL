@@ -2,7 +2,7 @@
 """
 webrtc_rx_audio.py — sends RX audio (radio -> browser) over WebRTC (aiortc).
 The RX audio path (2026-08-24 onward), replacing the direct
-browser<->ham_audio.exe WebSocket/Opus RX path. Reported live over LTE: RX
+browser<->ham_audio.exe WebSocket/Opus RX path. Over LTE, RX
 audio and control both degraded together under any competing network
 traffic, worst on WS - classic TCP head-of-line blocking, where one
 delayed/lost segment stalls everything queued behind it on the same
@@ -114,7 +114,7 @@ class _RxAudioTrack(MediaStreamTrack):
             return pcm
 
     async def recv(self):
-        # DIAGNOSTIC (2026-08-24): reported live - the connection reaches
+        # DIAGNOSTIC (2026-08-24): the connection reaches
         # ICE 'completed'/state 'connected', real audio is flowing
         # server-side (_rx_loop's own frame counter proves that, but NOT
         # that THIS track's queue is actually being drained), then closes
@@ -219,8 +219,7 @@ class WebRTCAudioSender:
             # network hiccup) that often self-heals within a second or two
             # without any action needed. Treating it the same as 'failed'
             # (a decisive, unrecoverable ICE failure) tore down and forced
-            # a full renegotiation on every minor blip - reported live as
-            # "connects, then dies almost immediately, repeatedly" over a
+            # a full renegotiation on every minor blip - it connected and died again, repeatedly, over a
             # real internet path (DuckDNS tunnel, not localhost/LAN).
             if pc.connectionState == "failed":
                 await self.close()
@@ -279,3 +278,4 @@ class WebRTCAudioSender:
             except Exception:
                 pass
             self._pc = None
+

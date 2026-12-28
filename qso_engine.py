@@ -266,6 +266,7 @@ def parse_message(message: str):
       "TO DE GRID"                      -> Tx1
       "TO DE +NN"/"TO DE -NN"           -> Tx1/Tx2 SNR report
       "TO DE R+NN"/"TO DE R-NN"         -> Tx3 ack + report
+      "TO DE R GRID"                    -> grid received + own grid (contests)
       "TO DE RRR"                       -> Tx4
       "TO DE RR73"                      -> Tx4 shortened
       "TO DE 73"                        -> Tx5
@@ -330,10 +331,14 @@ def parse_message(message: str):
     to_base = base_call(call_to)
     de_base, de_suffix, de_prefix = strip_suffix(call_de)
     tail = parts[2]
+    # Contest exchange: "R" and the locator as two words
+    r_grid = tail == 'R' and len(parts) > 3 and re.fullmatch(r'[A-R]{2}\d{2}', parts[3]) is not None
+    if r_grid:
+        tail = parts[3]
 
     is_rrr = (tail == 'RRR')
     is_73 = (tail == '73')
-    is_rr73 = (tail == 'RR73')
+    is_rr73 = (tail == 'RR73') and not r_grid
     report = None
     if not (is_rrr or is_73 or is_rr73):
         # SNR report: "+NN", "-NN", "R+NN", "R-NN" (R prefix = ack + report)
@@ -348,7 +353,7 @@ def parse_message(message: str):
         'is_cq': False, 'is_rrr': is_rrr, 'is_73': is_73, 'is_rr73': is_rr73,
         'report': report, 'cq_modifier': None,
         'de_base': de_base, 'de_suffix': de_suffix, 'de_prefix': de_prefix,
-        'to_base': to_base,
+        'to_base': to_base, 'r_grid': r_grid,
     }
 
 
@@ -368,16 +373,11 @@ ST_DONE = 'DONE'                  # QSO finished (received/sent 73), ready to lo
 # Deliberately separate from webapp.py's silence-based retry/give-up
 # timer (_max_retries=4 there) - that one covers TOTAL SILENCE from the
 # partner; this one covers the partner being audibly present and
-# replying, but stuck (never progressing past our report). Live report
-# (2026-09-03): "automat nie powtarzal w kolko raportu do klienta jesli
-# powtorzylismy 3 razy i nam nie potwierdzil powinien nastapic stop".
+# replying, but stuck (never progressing past our report). After this many repeats the QSO is given up.
 MAX_REPORT_REPEATS = 3
 
 
-# Handoff item E (2026-10-20, live report: "na 10 wybranych stacji tylko
-# raz udalo sie zmiescic w czasie zeby cos nadac" / automation just grabbed
-# the FIRST decoded reply to our CQ instead of picking the best one when
-# several stations answer in the same decode batch). Priority: when no
+# Priority: when no
 # "new DXCC/grid" criterion applies (not implemented here - would need a
 # full DXCC prefix table, out of scope for this fix), fall back to picking
 # by worked-before status, then best SNR. Kept as a small, pure,
@@ -428,15 +428,14 @@ class QsoEngine:
         # "message FROM THE CURRENT QSO PARTNER" branch. Used by webapp.py
         # for QSO log time_on, matching WSJT-X/JTDX (freezes TIME_ON at
         # Tx2/Tx3 - the first real exchange - not at the first CQ answer).
-        # FIX (reported live 2026-08-26: "wolalem RI1FJL cale QSO trwa
-        # 5min? tyle ile wolalem" - logged duration included several
-        # minutes of us calling before the partner ever heard us, because
-        # started_at was used instead, anchored to the very first call
-        # attempt/retry).
+        # FIX.
         self.first_contact_at = None
         self.last_activity_at = None
         self.last_tx_at = None    # when we LAST sent anything in this QSO
         self.retry_count = 0      # how many times we repeated the last message with no reply
+        # Contest with locators instead of reports (set before start_qso):
+        # "R KO02" is sent where a normal QSO has the first report
+        self.grid_exchange = False
         self.report_repeat_count = 0  # how many times we've re-sent our report to a stuck (but replying) partner - see MAX_REPORT_REPEATS
 
     # ── QSO management ──────────────────────────────────────────────────────
@@ -581,7 +580,7 @@ class QsoEngine:
         de_base = parsed.get('de_base') or base_call(call_de) if call_de else None
         partner_base = base_call(self.partner_call) if self.partner_call else None
         if de_base != partner_base:
-            # FIX (reported live 2026-08-26): 73/RR73/RRR are QSO-ENDING
+            # FIX: 73/RR73/RRR are QSO-ENDING
             # confirmations, never a valid QSO-starting message — ignore
             # them here instead of enqueueing/auto-starting. Without this,
             # the following loop was possible: partner sends RR73 -> we
@@ -704,9 +703,7 @@ class QsoEngine:
                 # report_or_grid=None here is deliberate: webapp.py MUST
                 # substitute the real SNR measurement before sending (see
                 # needs_measured_report).
-                # FIX (2026-09-03, live report: "automat nie powtarzal w
-                # kolko raportu do klienta jesli powtorzylismy 3 razy i
-                # nam nie potwierdzil powinien nastapic stop"): if we're
+                # FIX: if we're
                 # ALREADY in REPORT_SENT (we sent this report before) and
                 # the partner is STILL sending the same raw, unconfirmed
                 # report instead of R+report, they never copied our reply
@@ -722,6 +719,17 @@ class QsoEngine:
                         'call_de': self.my_call,
                         'report_or_grid': None, 'r_flag': True,
                         'qso_complete': False, 'needs_measured_report': True}
+
+        # "R KO02": our grid received, here is theirs - confirm and finish,
+        # as for "R-12" above.
+        if parsed.get('r_grid'):
+            if self.state == ST_DONE:
+                return None
+            self.partner_grid = parsed['extra']
+            self.state = ST_DONE
+            return {'action': 'reply', 'call_to': self.partner_call,
+                    'call_de': self.my_call, 'report_or_grid': 'RR73',
+                    'r_flag': False, 'qso_complete': True}
 
         # Message with a grid (Tx1) — the partner is initiating, we reply
         # with a report. report_or_grid=None: webapp.py MUST substitute a
@@ -754,6 +762,10 @@ class QsoEngine:
                     return self._give_up_stuck_report()
                 self.report_repeat_count += 1
             self.state = ST_REPORT_SENT
+            if self.grid_exchange and self.partner_grid:
+                return {'action': 'reply', 'call_to': self.partner_call,
+                        'call_de': self.my_call, 'report_or_grid': self.my_grid,
+                        'r_flag': True, 'qso_complete': False}
             return {'action': 'reply', 'call_to': self.partner_call,
                     'call_de': self.my_call, 'report_or_grid': None,
                     'r_flag': False, 'qso_complete': False,
@@ -813,8 +825,7 @@ class QsoEngine:
         return (time.time() - self.last_tx_at) >= period_s
 
     def should_retransmit_slot(self, window_s: float) -> bool:
-        """Slot-grid-aware alternative to should_retransmit() (handoff
-        item F, 2026-10-20, live report: retry "slizga sie o 1 slot").
+        """Slot-grid-aware alternative to should_retransmit().
 
         should_retransmit() compares a CONTINUOUS elapsed duration against
         a threshold - but it's only ever evaluated when some decode
@@ -853,3 +864,5 @@ class QsoEngine:
         of chasing an unresponsive station forever, so the limit is ALWAYS
         ENABLED here."""
         return self.retry_count >= max_retries
+
+

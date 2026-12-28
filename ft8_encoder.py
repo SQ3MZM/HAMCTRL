@@ -343,7 +343,9 @@ def _encode_g15(grid_or_report):
       4-character grid -> _grid_to_ng() (range 0..32399)
       ""             -> g15=32401, r_flag=False
       "RRR"          -> g15=32402, r_flag=False
-      "RR73"         -> g15=32403, r_flag=False
+      "RR73"         -> g15=32373, r_flag=False (sent as the locator RR73, like
+                        WSJT-X; 32403 reads the same, but weak-signal decoders
+                        look for 32373)
       "73"           -> g15=32404, r_flag=False
       "+NN" / "-NN"  -> g15 = 32400 + (report + 35), r_flag=False
                         report range: -30..+49 (g15: 32405..32484)
@@ -355,7 +357,7 @@ def _encode_g15(grid_or_report):
     if g == "RRR":
         return 32402, False
     if g == "RR73":
-        return 32403, False
+        return _grid_to_ng(g), False
     if g == "73":
         return 32404, False
     m = re.match(r'^(R)?([+-]\d{1,2})$', g)
@@ -648,8 +650,7 @@ def generate_tx_pcm48k(call_to, call_de, report_or_grid, r_flag=False,
 
     CONSEQUENCE if txVolume is left at its 1.0 fallback (never set via the
     UI slider): effective drive is only 0.12 * 1.0 = 12% of full scale —
-    too weak to reach the radio's ALC threshold at all. Symptom reported
-    live: ALC pinned at 0% and PO/PWR reading capped around 30% even with
+    too weak to reach the radio's ALC threshold at all. Symptom: ALC pinned at 0% and PO/PWR reading capped around 30% even with
     the radio's own RF POWER set to 100%. That's not a meter bug — with no
     ALC activity, the radio isn't being driven hard enough to reach its
     set power. Raise txVolume (Ustawienia > FT8 TX Volume) until ALC just
@@ -754,3 +755,4 @@ if __name__ == "__main__":
     pcm, debug, dur = generate_tx_pcm48k("CQ", "XX0XXX", "KO02")
     print(f"\nAudio: {len(pcm)} bytes PCM, {dur:.2f}s, ldpc_valid={debug['ldpc_valid']}")
     print("ALL OK" if all_ok else "SOME TESTS FAILED")
+

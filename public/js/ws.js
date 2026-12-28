@@ -136,7 +136,7 @@ function initAudioContext() {
         // whatever was captured _audioTarget ago, i.e. still the tail end
         // of what we just said. Restoring gain instantly surfaced that
         // queued tail as "hearing myself with a delay right after I
-        // stopped talking" (reported live). Hold the mute for one more
+        // stopped talking". Hold the mute for one more
         // buffer-length so that stale audio drains silently first.
         const delayMs = Math.round((_audioTarget || 0.18) * 1000);
         window._duckUnmuteTimer = setTimeout(() => {
@@ -165,7 +165,7 @@ function initAudioContext() {
     // We look for Realtek/Speakers as "default" — not communications/VB
     if (audioCtx.setSinkId) {
       _applyOutputSinkId();
-      // FIX: reported live - RX audio (incl. the SSB MONI echo) kept
+      // FIX: RX audio (incl. the SSB MONI echo) kept
       // playing through the laptop's built-in speakers even with
       // headphones plugged in and PROFIL's output device left on
       // "Domyślne" (default). Root cause: an AudioContext's implicit
@@ -202,9 +202,8 @@ window.addEventListener('app:ready', () => {
 // other system audio (including our RX playback) for as long as ANY app
 // holds the microphone open - which an always-on mic does permanently,
 // not just while actually transmitting. Back to manual: the "Nadawanie
-// TX - mikrofon" button in RADIO must be clicked once before SSB, same
-// as before this session. If the user sets that Windows option to "Do
-// nothing", auto-start can safely come back - ask before re-adding it.
+// TX - mikrofon" button in RADIO must be clicked once before SSB. If the user sets that Windows option to "Do
+// nothing", auto-start can safely come back.
 
 // (click, touch, key) — the browser's autoplay policy
 function _resumeAudioOnGesture() {
@@ -302,7 +301,7 @@ function initOpusDecoder() {
 let _nextAudioTime = 0;
 let _aheadAvg = 0;
 // A fixed 180ms target left ALMOST NO margin against the real jitter
-// observed live by the user over an LTE tunnel (sq3mzmremote.duckdns.org)
+// observed over an LTE tunnel
 // - a single 183ms RTT spike (no JS blocking, no reaction from the
 // adaptive bitrate in ham_audio.exe - too small to overflow the 5.12s
 // Rust buffer) was fully enough to drain this buffer and produce an
@@ -484,14 +483,16 @@ function connect() {
     // Subscribe to channels per the CURRENTLY active tab (not just
     // 'control'). Without this, after a reconnect the client wouldn't get
     // scope_frame/ft8_waterfall until switching tabs.
-    const activePage = document.querySelector('.tab-btn.active')?.getAttribute('onclick')?.match(/'(\w+)'/)?.[1] || 'radio';
+    const activePage = document.querySelector('.page-content.active')?.id.slice(5) || 'radio';
     const channelsForPage = {
       radio:     ['control', 'scope'],
       wsjtx:     ['control', 'scope', 'ft8'],
       dxcluster: ['control', 'dxcluster'],
+      digi:      ['control', 'digi'],
     };
     const channels = channelsForPage[activePage] || ['control'];
     ws.send(JSON.stringify({ type: 'subscribe', channels }));
+    window.Digi?.reopen?.();
 
     // RX audio is always enabled (the manual enable button was removed —
     // the server now auto-starts the physical audio stream on startup,
@@ -534,7 +535,7 @@ function connect() {
 function _syncTxMicButton(active) {
   const btn = document.getElementById('tx-mic-btn');
   if (!btn) return;
-  btn.textContent      = active ? '⏹ Zatrzymaj TX mikrofon' : '🎤 Nadawanie TX — mikrofon';
+  btn.textContent      = I18n.t(active ? 'tx_mic_stop' : 'tx_mic_start');
   btn.style.color      = active ? 'var(--red)' : 'var(--dim)';
   btn.style.borderColor = active ? 'var(--red)' : 'rgba(var(--red-rgb),0.3)';
 }
@@ -578,9 +579,7 @@ function handleMessage(msg) {
         // Now: when msg.bands doesn't exist, we keep whatever is already
         // in S.bands (the same defensive pattern as freq/mode/etc. below, ?? instead of ||).
         bands:     msg.bands     ?? S.bands,
-        // FIX (2026-10-22, live report with [modes-debug] console logs:
-        // regular users intermittently saw ALL modes instead of the 4 the
-        // admin granted). msg.modes is the FULL hardcoded mode list, not the
+        // FIX. msg.modes is the FULL hardcoded mode list, not the
         // admin's enabled set - this overwrote the correct S.modes that
         // loadBandsConfig() had already set, on every init (login AND every
         // WS reconnect). Same bug class as bands above. Use the enabled list
@@ -606,8 +605,7 @@ function handleMessage(msg) {
       if (msg.rigPowerOn !== undefined) {
         if (window.AppState) window.AppState.rigPowerOn = !!msg.rigPowerOn;
         window.RadioFunctions?.handlePowerState?.(!!msg.rigPowerOn);
-        // FIX (2026-10-21, live report: "pokazuje sie [RADIO WYLACZONE] w
-        // momencie wylaczenia ale sie wyloguje zaloguje i napis znika") -
+        // FIX -
         // the waterfall's own "RADIO WYLACZONE" source badge only ever
         // reacted to a LIVE power-off event (Waterfall.onPowerReset(),
         // elsewhere in this file) or a live scope frame resuming - a fresh
@@ -676,9 +674,7 @@ function handleMessage(msg) {
     case 'cw_done':
     case 'cw_stopped':
     case 'cw_error':
-      // FIX (reported live 2026-08-24: "bardzo dlugo czeka zanim mi
-      // pozwoli makro znow nadac" - every CW send left the keyer looking
-      // "busy" for ~20s). cw.js's own handleWS() (clears cwActive on
+      // FIX. cw.js's own handleWS() (clears cwActive on
       // cw_done/cw_stopped/cw_error, sets it on cw_sending) was never
       // wired into this dispatcher on desktop at all - only mobile.js
       // forwarded these types to CW.handleWS. Without it, cwActive here
@@ -930,9 +926,11 @@ function handleMessage(msg) {
       // 'default' below, where it would normally reach WSJTX.handleWS —
       // the live rotator position reading in the WSJT-X panel (ANTENNA
       // row) never got ongoing updates, only a one-time fetch from
-      // init(). Reported live as: "the rotator position only refreshes
-      // when you switch tabs" — in reality that was the only time it ever got a value at all.
+      // init(), so the rotator position was refreshed only when switching tabs.
       if (typeof window.WSJTX?.handleWS === 'function') WSJTX.handleWS(msg);
+      break;
+    case 'digi_wf': case 'digi_text': case 'digi_info': case 'digi_state':
+      window.Digi?.handleWS?.(msg);
       break;
     case 'deepcw_text':
       window.DeepCW?.handleText?.(msg);
@@ -966,6 +964,7 @@ function handleMessage(msg) {
       break;
     default:
       // WSJTX and other modules
+      if (msg.type === 'qso_logged') window.Contest?.onLogged?.(msg.qso);
       if (typeof window.WSJTX?.handleWS  === 'function') WSJTX.handleWS(msg);
       if (typeof window.Chat?.handleWS   === 'function') Chat.handleWS(msg);
       if (typeof window._wsRotatorHandler === 'function') window._wsRotatorHandler(msg);
@@ -1098,9 +1097,7 @@ window.AudioControls = (function() {
   // still remember the pre-mute volume (_rxVol), only the OUTPUT is forced to
   // 0 while muted, so unmuting restores exactly where the user left it.
   //
-  // RX MUTE (below) is scoped to DIGI ONLY (2026-09-06, explicit live
-  // requirement: "ten przycisk ma tylko pracowac w zakladce ft8/wjstx i nie
-  // dotykac ssb i cw" - SSB/CW already have their own audio control, MON/
+  // RX MUTE (below) is scoped to DIGI ONLY (2026-09-06; SSB/CW already have their own audio control, MON/
   // mic monitor, and must never go silent because of this button). So the
   // mute only actually takes effect while the radio's CURRENT mode is a
   // digi sub-mode - checked here, on every call, using the live
@@ -1110,7 +1107,7 @@ window.AudioControls = (function() {
     const muteActive = _rxMuted && _isDigiMode(window.AppState?.mode);
     const gain = muteActive ? 0 : _rxVol * 0.9;
     if (window._masterGain) window._masterGain.gain.value = gain;
-    // BELT AND SUSPENDERS (2026-08-24): reported live - masterGain.gain
+    // BELT AND SUSPENDERS (2026-08-24): masterGain.gain
     // confirmed set to 0 (via window._debugAudio()) while RX audio kept
     // playing at full volume regardless. The RX <audio> element (see
     // ws.js's ontrack handler) is tapped into masterGain via
@@ -1133,13 +1130,11 @@ window.AudioControls = (function() {
     try { localStorage.setItem(_rxVolKey(), pct); } catch(e) {}
   }
 
-  // ── RX MUTE (2026-09-06, live request: "jeden lubi sluchac dekodow,
-  // drugiemu to przeszkadza, per user") — a per-operator speaker mute.
+  // ── RX MUTE (2026-09-06) — a per-operator speaker mute.
   // Deliberately applied at the _masterGain stage (same one setRxVol uses),
   // which is the SINGLE shared RX audio path for SSB/CW/FT8 alike (the
   // radio doesn't know or care what mode decodes its audio) - so one
-  // button covers every mode, not just the FT8/WSJT-X panel it was
-  // requested from. Persisted per-user like RX VOL (own speaker
+  // button covers every mode, not just the FT8/WSJT-X panel it sits in. Persisted per-user like RX VOL (own speaker
   // preference, not a station-wide setting).
   let _rxMuted = false;
 
@@ -1160,8 +1155,8 @@ window.AudioControls = (function() {
       btn.textContent = _rxMuted ? '🔇' : '🔊';
       btn.classList.toggle('active', _rxMuted);
       btn.title = _rxMuted
-        ? 'Odblokuj dzwiek RX na digi (FT8/FT4)'
-        : 'Wycisz dzwiek RX na digi (FT8/FT4) — nie dotyka SSB/CW';
+        ? I18n.t('ui_rx_unmute')
+        : I18n.t('ui_rx_mute');
     }
     try { localStorage.setItem(_rxMuteKey(), _rxMuted ? '1' : '0'); } catch(e) {}
   }
@@ -1273,17 +1268,14 @@ window.AudioControls = (function() {
 // <audio> element - a plain element would play, but bypasses _masterGain
 // entirely, so the RX VOL slider (setRxVol, below) and setTxAudioDuck
 // (mutes RX during our own TX so MONI doesn't feed back our own tone)
-// would both silently do nothing. Reported live exactly this: "audio
-// latency badge doesn't work, RX vol slider doesn't work" - both because
-// this used to be a plain <audio> element with none of that wiring.
+// would both silently do nothing. That happened when this used to be a plain <audio> element with none of that wiring.
 let _rxPc = null;
 let _rxSourceNode = null;
 let _rxAudioEl = null;
 let _rxStatsTimer = null;
 
 // DIAGNOSTIC (2026-08-24): audioCtx/_rxPc live inside this file's closure,
-// not on window - reported live as "audioCtx is not defined"/"_rxPc is not
-// defined" when trying to inspect them directly from the DevTools console.
+// not on window, so they can't be inspected directly from the DevTools console.
 // This exposes a read-only snapshot so state can actually be checked live
 // without needing to touch closure internals.
 window._debugAudio = function() {
@@ -1471,9 +1463,7 @@ function _connectAudioWs() {
 // back on the radio's sound card. The server handles signaling over
 // WebSocket (webrtc_offer/answer/ice).
 //
-// "HOT PTT" (2026-10-18, live report via SDR in Italy: "wejscie szybko na
-// radio bez gubienia ramek... jesli szybko chce rzucic 59 moze wyjsc 9 albo
-// nic"): this used to tear down and rebuild the ENTIRE WebRTC connection
+// "HOT PTT": this used to tear down and rebuild the ENTIRE WebRTC connection
 // (new RTCPeerConnection, fresh SDP offer/answer, fresh ICE/DTLS over the
 // real internet via a public STUN server) on EVERY single PTT press, then
 // wait for it to reach 'connected' before keying PTT at all. Anything said
@@ -1603,9 +1593,7 @@ const _txMic = (() => {
     return pc.connectionState === 'connected';
   }
 
-  // RE-ENTRANCY GUARD (2026-10-18, live report: "raz jest w miare glosna za
-  // chwile mowie tym samym poziomem glosu to ledwo ja slychac" - varies
-  // BETWEEN separate PTT presses, same speaking volume): start() used to
+  // RE-ENTRANCY GUARD: start() used to
   // have no protection against being called a SECOND time while a FIRST
   // call was still mid-flight (active doesn't flip true until the whole
   // getUserMedia + EQ-chain + replaceTrack sequence finishes) - a fast
@@ -1721,9 +1709,9 @@ const _txMic = (() => {
       // e.message is often EMPTY for OverconstrainedError - e.name/e.constraint
       // are where the actual reason lives, so log/show those too instead of
       // a blank "brak dostepu do mikrofonu: " with zero diagnostic value.
-      const _detail = e.constraint ? `${e.name}: ${e.constraint}` : (e.message || e.name || 'nieznany blad');
+      const _detail = e.constraint ? `${e.name}: ${e.constraint}` : (e.message || e.name || I18n.t('mic_unknown'));
       console.warn('[txmic] getUserMedia error:', e.name, e.constraint, e.message);
-      window.UI?.showToast('Brak dostepu do mikrofonu: ' + _detail, 'error');
+      window.UI?.showToast(I18n.t('mic_denied') + _detail, 'error');
       return false;
     }
 
@@ -1777,13 +1765,13 @@ const _txMic = (() => {
     const _pttT0 = performance.now();
     const _wasReady = _micIsOpen();
     if (!navigator.mediaDevices?.getUserMedia) {
-      window.UI?.showToast('Mikrofon niedostepny (brak getUserMedia w przegladarce)', 'error');
+      window.UI?.showToast(I18n.t('mic_unavail'), 'error');
       return false;
     }
 
     const pcOk = await _ensureWarmPc();
     if (!pcOk) {
-      window.UI?.showToast('Nie udalo sie nawiazac polaczenia WebRTC z serwerem', 'error');
+      window.UI?.showToast(I18n.t('mic_webrtc'), 'error');
       return false;
     }
     if (stopRequested) {
@@ -1812,7 +1800,7 @@ const _txMic = (() => {
       await sender.replaceTrack(micTrack);
     } catch (e) {
       console.warn('[txmic] replaceTrack error:', e.message);
-      window.UI?.showToast('Blad podlaczenia mikrofonu do polaczenia WebRTC', 'error');
+      window.UI?.showToast(I18n.t('mic_attach'), 'error');
       window.WS?.send({ type: 'webrtc_tx_off' });
       _detach();
       if (!warm) closeMic();
@@ -1999,3 +1987,11 @@ document.addEventListener('DOMContentLoaded', () => {
 });
 
 })();
+
+
+
+
+
+
+
+

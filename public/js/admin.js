@@ -160,7 +160,7 @@ function _openModal(u) {
   // Set the permission checkboxes. FIX (2026-09-03): this used to be
   // all-or-nothing (u.permissions if the object exists AT ALL, else the
   // whole DEFAULT_PERMS) - for an existing user missing just ONE key
-  // (e.g. "split", which only started being enforced this session) it
+  // (e.g. "split", which only started being enforced later) it
   // showed that single checkbox as unchecked, misleading the admin into
   // thinking someone had deliberately denied it. Merge per-key instead -
   // any key actually present in the stored record (true or false) wins,
@@ -523,7 +523,7 @@ async function loadRigFeatures() {
       headers: token ? { 'Authorization': `Bearer ${token}` } : {}
     });
     const data = await r.json();
-    if (!data.ok) throw new Error(data.error || 'blad');
+    if (!data.ok) throw new Error(data.error || I18n.t('profile_error_fallback'));
     _rigFeaturesData = data;
     renderRigFeaturesConfig(data.features || [], data.dynamic || {actions:[],sliders:[]});
   } catch(e) {
@@ -779,7 +779,7 @@ async function saveRigFeatures() {
       }),
     });
     const data = await r.json();
-    if (!data.ok) throw new Error(data.error || 'blad');
+    if (!data.ok) throw new Error(data.error || I18n.t('profile_error_fallback'));
     window.UI?.showToast(I18n.t('cfg_toast_config_saved'), 'success');
     await loadRigFeatures();
   } catch(e) {

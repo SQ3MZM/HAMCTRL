@@ -88,7 +88,7 @@ function connectRxWebRTC() {
     // (brief ICE hiccup) and can self-recover; only 'failed'/'closed' are
     // terminal. Auto-reconnect after a short delay if RX is still
     // supposed to be on - previously this just closed and gave up,
-    // matching exactly what was reported live: audio died the moment
+    // so audio died the moment
     // something (FT8 decode CPU load) stressed the connection, and only a
     // full page reload (a brand new RTCPeerConnection) brought it back.
     if (rxPc && (rxPc.connectionState === 'failed' || rxPc.connectionState === 'closed')) {

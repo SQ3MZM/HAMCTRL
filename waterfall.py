@@ -12,18 +12,8 @@ F_MIN = 100
 F_MAX = 3000
 N_BINS = 200  # number of frequency bins per waterfall column (~14Hz/bin resolution)
 
-# Global state for SMOOTH, TIME-STABLE color scaling.
-# CRITICAL: recomputing db_min/db_max from scratch for EVERY column (e.g.
-# from its own percentiles) makes the same physical signal level get a
-# different color in every successive time column — it looks like random
-# noise instead of stable, horizontal tone lines. Instead we keep a
-# slowly-updated (EMA) range that only shifts over many seconds.
-_ema_db_lo = None
-_ema_db_hi = None
-_EMA_ALPHA = 0.05  # smaller = slower to adapt (more stable image)
-
-# TIME smoothing of the column itself (per-bin), separate from the color
-# range smoothing above. EACH column is an independent, short FFT window
+# TIME smoothing of the column itself (per-bin), separate from the
+# levels (Leveler below). EACH column is an independent, short FFT window
 # (0.3-0.8s of audio) — without smoothing, adjacent time columns have high
 # variance (a different noise slice each time), giving a jagged,
 # "staircase" look instead of the smooth vertical streaks seen in real
@@ -85,75 +75,60 @@ def compute_waterfall_column(audio_chunk, n_bins=N_BINS, f_min=F_MIN, f_max=F_MA
     return db.astype(np.float32)
 
 
-def quantize_for_transport(db_column, db_min=None, db_max=None, threshold=0.28, steepness=4.5, floor=42):
+class Leveler:
     """
-    Quantizes a dB column to a list of ints 0-255 (1 byte/bin instead of
-    float32), to shrink the JSON payload sent roughly every 0.8s over WS.
+    Turns columns in dB into 0-255 for the page, with no settings: the level
+    is counted from the noise at that very frequency, so the background is
+    even from edge to edge and a given strength always has the same colour.
+    0 = 4 dB under the noise, 255 = 34 dB over it (the palette in
+    wsjtx_scope.js is drawn for this scale).
 
-    If db_min/db_max aren't given, uses the SMOOTHED (EMA) global range,
-    updated slowly from each new column's percentiles — the absolute dB
-    level depends heavily on the audio input hardware/gain, so the range
-    needs to adapt dynamically, BUT must stay STABLE between consecutive
-    columns (otherwise the same physical signal gets a different color
-    every column, which looks like random noise instead of clean,
-    horizontal FT8 tone lines).
-
-    threshold/steepness: a SIGMOID contrast curve (S-curve), NOT a simple
-    gamma. Measurement on a real recording showed that ~75% of values
-    (typical background/weak noise, not signal) already landed around
-    0.2-0.3 of the normalized range — with a simple gamma (<1.0) that
-    range got brightened along with real weak signals, making the WHOLE
-    band look "busy" and making it impossible to tell empty spectrum from
-    an active transmission. The sigmoid clearly DARKENS everything below
-    threshold (silence/noise stays black) and BOOSTS everything above it
-    (even weak signals become distinct) — giving a sharp, readable
-    separation instead of uniform brightening. steepness controls how
-    sharp the transition is.
-
-    floor: the minimum value (0-255) for the BACKGROUND — measured
-    directly from a reference JTDX screenshot, where typical noise renders
-    as a saturated blue (not black). Without this, in very quiet bands the
-    whole image went black (mathematically correct, but less readable/
-    familiar visually than the original). floor raises the minimum so the
-    noise "carpet" is always visible, while contrast against real signals
-    is preserved (because floor is added AFTER the sigmoid, as a floor,
-    not a shift of the whole curve).
+    Noise at a frequency = its quiet moments in the last 30 s, compared with
+    the neighbours (a station calling all the time is not noise), never lower
+    than the neighbours and at most `edge` dB higher (slopes of the filter).
     """
-    global _ema_db_lo, _ema_db_hi
-    if db_min is None or db_max is None:
-        # We use p10 (10th percentile) as the lower bound — spreading the
-        # data range wider in the palette so the noise background lands in
-        # a colored blue (~40-80/255) instead of near-black (floor=18/255
-        # as before). This gives a livelier, more readable waterfall
-        # similar to WSJT-X/JTDX.
-        # EMA smooths the range between columns so colors stay stable.
-        p_lo = float(np.percentile(db_column, 10))  # p10 instead of p50 — wider data range in the palette
-        p_hi = float(np.percentile(db_column, 99.5))
-        if p_hi - p_lo < 10:
-            p_hi = p_lo + 10
-        target_lo = p_lo
-        target_hi = p_hi + 3
-        if _ema_db_lo is None:
-            _ema_db_lo, _ema_db_hi = target_lo, target_hi
-        else:
-            _ema_db_lo += _EMA_ALPHA * (target_lo - _ema_db_lo)
-            _ema_db_hi += _EMA_ALPHA * (target_hi - _ema_db_hi)
-        db_min, db_max = _ema_db_lo, _ema_db_hi
-    clipped = np.clip(db_column, db_min, db_max)
-    norm = (clipped - db_min) / (db_max - db_min)  # 0..1
+    LO, HI = -4.0, 34.0
 
-    # Sigmoid centered on 'threshold', normalized so norm=0 -> 0 and
-    # norm=1 -> 1 (keeps the full black/white range at the extremes).
-    s = 1.0 / (1.0 + np.exp(-steepness * (norm - threshold)))
-    s0 = 1.0 / (1.0 + np.exp(steepness * threshold))
-    s1 = 1.0 / (1.0 + np.exp(-steepness * (1.0 - threshold)))
-    contrast = (s - s0) / (s1 - s0)
-    contrast = np.clip(contrast, 0.0, 1.0)
+    def __init__(self, bin_hz, col_s, edge=8.0):
+        self.w = max(3, round(145 / bin_hz))        # neighbours: +-145 Hz
+        self.keep = round(30 / col_s)
+        self.mute_max = round(2 / col_s)
+        self.edge = edge
+        self.reset()
 
-    scaled = contrast * 255
-    # Floor: the minimum visible value, so the background is never
-    # completely black (as in the reference JTDX). We scale the rest of
-    # the range (floor..255) so the strongest signals still reach a full 255.
-    scaled = floor + scaled * (255 - floor) / 255.0
-    scaled = np.clip(scaled, 0, 255).astype(np.uint8)
-    return scaled.tolist()
+    def reset(self):
+        self.hist, self.noise, self.level, self.muted = [], None, None, 0
+
+    @staticmethod
+    def _mean(x, n):
+        return np.convolve(np.pad(x, n // 2, mode="edge"), np.ones(n) / n, "valid")
+
+    def column(self, db, tx=False):
+        """tx: our own transmission - a black line, nothing is learned."""
+        n = len(db)
+        if tx:
+            return np.zeros(n, np.uint8)
+        if self.hist and len(self.hist[0]) != n:
+            self.reset()
+        m = float(np.median(db))
+        if self.level is not None and m < self.level - 15:
+            # A moment of silence (the receiver after a transmission) says
+            # nothing about the noise; when it lasts, the noise is lower now.
+            self.muted += 1
+            if self.muted <= self.mute_max:
+                return np.zeros(n, np.uint8)
+            self.reset()
+        self.muted = 0
+        self.level = m if self.level is None else self.level + 0.05 * (m - self.level)
+        self.hist.append(np.asarray(db, np.float32))
+        del self.hist[:-self.keep]
+        quiet = np.percentile(np.array(self.hist), 12, axis=0)
+        near = np.percentile(np.lib.stride_tricks.sliding_window_view(
+            np.pad(quiet, self.w, mode="edge"), 2 * self.w + 1), 40, axis=1)
+        near = self._mean(near, 7)
+        noise = self._mean(np.clip(quiet, near, near + self.edge), 3)
+        self.noise = noise if self.noise is None else self.noise + 0.15 * (noise - self.noise)
+        over = db - self.noise
+        # Between the periods the receiver's AGC lifts everything at once
+        over = over - max(0.0, float(np.percentile(over, 20)) - 3)
+        return (np.clip((over - self.LO) / (self.HI - self.LO), 0, 1) * 255).astype(np.uint8)

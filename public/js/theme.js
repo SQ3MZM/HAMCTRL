@@ -14,9 +14,7 @@
  * UI.setTheme/loadTheme (ui.js), zapisywany per-user jako
  * localStorage["theme_<uid>"]. Pierwsza wersja tego pliku uzywala
  * data-theme dla jasny/ciemny tez - obie funkcje walczyly o jeden
- * atrybut i sie nawzajem nadpisywaly (ten plik non-stop resetowal
- * wybrany przez usera wariant koloru z powrotem na light/dark - live
- * report 2026-10-15: "przestaly dzialac kolory bursztyn/crt"). Odtad:
+ * atrybut i sie nawzajem nadpisywaly. Odtad:
  * data-theme = tylko ui.js, data-mode = tylko ten plik.
  *
  * Anti-flash: index.html ma w <head> maly inline <script> ktory ustawia

@@ -35,10 +35,15 @@ person transmits at a time.
 - CI-V radio control: VFO A/B, mode, filters, sliders, band scope + waterfall
 - Own FT8/FT4 decoder (Rust, real-time) and encoder (Python) — no WSJT-X/JTDX installation needed
 - Full auto-QSO engine: Call 1st queue, Hound mode (for working Fox/DXpedition stations), MSHV multistream support
+- RTTY, PSK and JTTY: own modems, macros, split operation, waterfall with movable markers
+- Contest logging: serial numbers and exchanges, duplicate check, live score, Cabrillo / EDI / ADIF files; contest contacts are kept apart from the normal log
 - CW keyer with a DeepCW audio-to-text assist layer
+- Voice keyer with separate recordings for each user
 - Rotator control (Yaesu GS-232A / SPID protocol)
 - DX cluster client
-- QSO log with CloudLog/WaveLog push, ADIF import/export
+- QSO log with CloudLog/WaveLog and ClubLog upload, ADIF import/export, statistics
+- Automatic backups of the log, accounts and settings
+- Other radios (Kenwood, Yaesu, Elecraft, ...) through Hamlib; tested on the air only with the IC-7300
 - COM-port bridge for third-party CI-V software (CW Skimmer, Ham Radio Deluxe, Logger32)
 - Low-latency WebRTC audio for SSB voice
 - Multi-user accounts, role-based permissions, shared-radio lock/queue
@@ -66,7 +71,7 @@ person transmits at a time.
 
 1. Download the installer from the [latest release](../../releases/latest).
 2. Run it, follow [INSTALL.md](INSTALL.md) — first-run setup (admin password, radio connection, CI-V settings on the transceiver) is a few steps, not entirely obvious the first time.
-3. Log in, connect your radio, open the RADIO or FT8/WSJT-X tab.
+3. Log in, connect your radio, open the RADIO or FT8 / DIGI tab.
 
 ### For developers (and AI coding assistants)
 
@@ -98,6 +103,10 @@ which is exactly what this is.) See [LICENSE](LICENSE).
   Taylor, K1JT; Copyright (C) 2016-2020 Igor Chernikov, UA3DJY, and Arvo
   Järve, ES1JA. Licensed under the GNU GPL version 3, which permits
   combining it with this AGPL-3.0 project.
+- **JTTY** was designed by the WSJT-X team (K1JT, K9AN and others). The
+  modem (`jtty_modem.py`) was written from the protocol description and
+  reference code in `lib/jtty` of [WSJT-X](https://github.com/WSJTX/wsjtx),
+  GNU GPL version 3.
 - **Icom** for the publicly documented CI-V protocol this project
   controls the radio through.
 - **CW decoding** uses the ONNX model from
@@ -153,10 +162,15 @@ systemowi blokady/przejęcia TRX, tak że nadaje zawsze tylko jedna osoba.
 - Sterowanie radiem po CI-V: VFO A/B, tryb, filtry, suwaki, scope + wodospad
 - Własny dekoder FT8/FT4 (Rust, czas rzeczywisty) i enkoder (Python) — bez instalowania WSJT-X/JTDX
 - Pełna automatyka QSO: kolejka Call 1st, tryb Hound (do pracy ze stacjami Fox/DXpedycjami), obsługa multistream MSHV
+- RTTY, PSK i JTTY: własne modemy, makra, praca w splicie, wodospad z przesuwanymi znacznikami
+- Log zawodów: numery i grupy kontrolne, sprawdzanie powtórzeń, wynik na żywo, pliki Cabrillo / EDI / ADIF; łączności z zawodów są oddzielone od zwykłego logu
+- Nagrane wywołania głosowe, osobne dla każdego użytkownika
 - Klucz CW z warstwą DeepCW (rozpoznawanie CW na tekst wspomagane audio)
 - Sterowanie rotorem (protokół Yaesu GS-232A / SPID)
 - Klient DX cluster
-- Log QSO z wysyłką do CloudLog/WaveLog, import/eksport ADIF
+- Log QSO z wysyłką do CloudLog/WaveLog i ClubLog, import/eksport ADIF, statystyki
+- Automatyczne kopie logu, kont i ustawień
+- Inne radia (Kenwood, Yaesu, Elecraft, ...) przez Hamlib; na żywo sprawdzone tylko z IC-7300
 - Mostek COM dla programów CI-V innych producentów (CW Skimmer, Ham Radio Deluxe, Logger32)
 - Audio SSB o niskim opóźnieniu przez WebRTC
 - Konta wielu użytkowników, uprawnienia wg roli, blokada/kolejka współdzielonego radia
@@ -186,7 +200,7 @@ systemowi blokady/przejęcia TRX, tak że nadaje zawsze tylko jedna osoba.
 
 1. Pobierz instalator z [najnowszego wydania](../../releases/latest).
 2. Uruchom, postępuj wg [INSTALL.md](INSTALL.md) — pierwsze uruchomienie (hasło admina, podłączenie radia, ustawienia CI-V w samym radiu) to kilka kroków, niekoniecznie oczywistych za pierwszym razem.
-3. Zaloguj się, podłącz radio, otwórz zakładkę RADIO albo FT8/WSJT-X.
+3. Zaloguj się, podłącz radio, otwórz zakładkę RADIO albo FT8 / DIGI.
 
 ### Dla programistów (i AI wspomagających programowanie)
 
@@ -217,6 +231,10 @@ HAMCTRL). Zobacz [LICENSE](LICENSE).
   Taylor, K1JT; Copyright (C) 2016-2020 Igor Chernikov, UA3DJY, oraz Arvo
   Järve, ES1JA. Licencja GNU GPL w wersji 3, która pozwala łączyć ten kod
   z projektem na licencji AGPL-3.0.
+- **JTTY** zaprojektował zespół WSJT-X (K1JT, K9AN i inni). Modem
+  (`jtty_modem.py`) napisano według opisu protokołu i kodu wzorcowego
+  z `lib/jtty` programu [WSJT-X](https://github.com/WSJTX/wsjtx), licencja
+  GNU GPL w wersji 3.
 - **Icom** za publicznie udokumentowany protokół CI-V, przez który ten
   projekt steruje radiem.
 - **Dekodowanie CW** korzysta z modelu ONNX z

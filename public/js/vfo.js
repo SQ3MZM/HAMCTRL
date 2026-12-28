@@ -67,15 +67,13 @@ function renderVFO() {
     }
     const step = getDigitStep(i);
     if (!step) return `<span class="vfo-digit" data-idx="${i}" data-step="0">${ch}</span>`;
-    // Up/down arrow triangles above/below each digit (2026-09-04,
-    // requested as an alternative to mouse-wheel scrolling over a
+    // Up/down arrow triangles above/below each digit (2026-09-04, an alternative to mouse-wheel scrolling over a
     // digit — a click affordance, useful on touchscreens too). NOTE:
     // deliberately NO onclick with a baked-in step here — see
     // _attachDigitListeners's click handler below, which identifies
     // the digit the same way the wheel handler already does (real
     // click position vs getBoundingClientRect, same off-by-one fix).
-    // A baked-in step was tried first and reported broken exactly
-    // like the old wheel bug (arrow over one digit bumped the next
+    // A baked-in step was tried first and was broken exactly like the old wheel bug (arrow over one digit bumped the next
     // one over) for the same underlying reason.
     return `<span class="vfo-digit-col">
       <span class="vfo-arrow vfo-arrow-up" data-dir="1" title="+${fmtStep(step)}">▲</span>
@@ -344,7 +342,7 @@ function renderKnobSVG() {
   el.innerHTML = `
   <svg id="vfo-knob" viewBox="0 0 100 100" width="90" height="90"
     style="cursor:ns-resize;display:block;margin:0 auto;"
-    title="Przeciągnij lub kręć kółkiem myszy">
+    data-i18n-title="ui_knob" title="Przeciągnij lub kręć kółkiem myszy">
     <!-- Outer ring -->
     <circle cx="50" cy="50" r="47" fill="#090c09" stroke="rgba(76,219,106,0.2)" stroke-width="1"/>
     <!-- Ticks every 30° -->
@@ -378,6 +376,7 @@ function renderKnobSVG() {
 
 // ── Export ───────────────────────────────────────────────────────────────────
 window.VFO = {
+  canControl: _canControl,
   renderVFO,
   updateVFODisplay,
   renderKnobSVG,
@@ -422,3 +421,5 @@ document.addEventListener('DOMContentLoaded', () => {
 });
 
 })();
+
+

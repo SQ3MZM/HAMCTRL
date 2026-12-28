@@ -196,8 +196,7 @@ function forwardToRadioFunctions(msg) {
   switch (msg.type) {
     case 'level_value':
     case 'rig_slider_ack':
-      // Diagnostic (reported live 2026-08-23 as "sliders don't stay in
-      // sync with www") — confirms whether the broadcast is even
+      // Diagnostic — confirms whether the broadcast is even
       // arriving here, to tell a routing bug apart from the silent
       // set_level-failure case already fixed server-side (webapp.py
       // _handle_rig_slider).
@@ -306,8 +305,7 @@ function handleMessage(msg) {
       window.MobileAudio?.setWarm?.(iHaveLock());
       break;
     case 'online_update':
-      // Reported live 2026-08-24: "nie widac userow na serwerze i nie
-      // widac prosb o radio" - the "Operatorzy" card (op-list/op-btn-*,
+      // The "Operatorzy" card (op-list/op-btn-*,
       // reused from radiolock.js) needs BOTH this (who's online) and
       // radio_lock_state above (who holds the radio) to render correctly;
       // desktop's ws.js handles them with the same single case, mirrored here.
@@ -582,7 +580,7 @@ function vfoSelect(vfo) {
 // UI (optimistic local update below), but per Hamlib's own icom.c this
 // command isn't reliably supported/ACKed on every rig (it defaults to
 // ASSUMING it fails until a live probe proves otherwise), which matches
-// exactly what was reported live: display updates, but the radio's real
+// the observed symptom: display updates, but the radio's real
 // VFO B still has the old frequency once you actually switch to it or
 // engage split.
 function vfoSwap() {
@@ -951,3 +949,4 @@ document.getElementById('m-vfoa-btn')?.addEventListener('click', () => vfoSelect
 document.getElementById('m-vfob-btn')?.addEventListener('click', () => vfoSelect('VFOB'));
 
 })();
+

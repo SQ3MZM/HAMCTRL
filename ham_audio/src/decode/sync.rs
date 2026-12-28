@@ -67,10 +67,14 @@ pub fn compute_spectrogram(audio: &[f32], p: &Params, freq_osr: usize, time_osr:
 /// Usrednione po czasie widmo (moc na bin) - liczone raz na przebieg,
 /// wejscie dla local_noise.
 pub fn avg_psd(spec: &Spectrogram) -> Vec<f32> {
+    // Blocks of a window not received yet are zero and do not count (they would
+    // lower the noise, so raise the reports of an early decode by 1 dB).
+    let used: Vec<usize> = (0..spec.n_blocks)
+        .filter(|bi| spec.mag[bi * spec.n_bins..(bi + 1) * spec.n_bins].iter().any(|&m| m > 0.0)).collect();
     (0..spec.n_bins).map(|fi| {
         let mut acc = 0f32;
-        for bi in 0..spec.n_blocks { acc += spec.mag[bi * spec.n_bins + fi]; }
-        acc / spec.n_blocks.max(1) as f32
+        for bi in &used { acc += spec.mag[bi * spec.n_bins + fi]; }
+        acc / used.len().max(1) as f32
     }).collect()
 }
 
@@ -320,4 +324,33 @@ pub fn find_candidates_ft4(spec: &Spectrogram, p: &Params, max_cands: usize, min
     }
     candidates.sort_by(|a, b| b.score.partial_cmp(&a.score).unwrap_or(std::cmp::Ordering::Equal));
     candidates
+}
+
+// Average power of a place where a signal may be, against the noise around it.
+const FT4_MIN_POWER: f32 = 1.12;
+
+/// FT4: places where the power averaged over the whole window rises above the
+/// noise. The average of about 100 symbols shows signals whose 16 sync tones
+/// alone do not stand out in the spectrogram. The start time is not known here
+/// (NAN): demod_ft4 looks for it in the whole window.
+pub fn find_power_ft4(avg: &[f32], spec: &Spectrogram, max_cands: usize) -> Vec<Candidate> {
+    const W: usize = 8;     // 4 tones of 20.8 Hz in bins of 10.4 Hz
+    if avg.len() < 3 * W { return vec![]; }
+    let sum: Vec<f32> = avg.windows(W).map(|w| w.iter().sum::<f32>() / W as f32).collect();
+    let half = (300.0 / spec.freq_step) as usize;
+    let mut out: Vec<Candidate> = Vec::new();
+    for i in 1..sum.len() - 1 {
+        if !(sum[i] >= sum[i - 1] && sum[i] > sum[i + 1]) { continue; }
+        let mut v = sum[i.saturating_sub(half)..(i + half).min(sum.len())].to_vec();
+        v.sort_by(|a, b| a.total_cmp(b));
+        let score = sum[i] / v[v.len() / 4].max(1e-12);
+        if score < FT4_MIN_POWER { continue; }
+        let d = sum[i - 1] - 2.0 * sum[i] + sum[i + 1];
+        let frac = if d < 0.0 { 0.5 * (sum[i - 1] - sum[i + 1]) / d } else { 0.0 };
+        let mid = (i + spec.bin_min) as f32 + frac + (W - 1) as f32 / 2.0;
+        out.push(Candidate { freq_hz: mid * spec.freq_step - 31.25, time_offset_s: f32::NAN, score });
+    }
+    out.sort_by(|a, b| b.score.total_cmp(&a.score));
+    out.truncate(max_cands);
+    out
 }

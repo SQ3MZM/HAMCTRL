@@ -2,8 +2,9 @@
 send the right tone, and RX audio must come back after the sound card does.
 The real methods run against fake hardware - nothing is transmitted.
 
-Run: PYTHONIOENCODING=utf-8 python test_tx_safety.py   (about 20 s)
+Run: PYTHONIOENCODING=utf-8 python tests/test_tx_safety.py   (about 20 s)
 """
+import _root
 import asyncio, sys, threading, time, types
 import numpy as np
 import webapp, audio_stream, civ, rigcat
@@ -109,6 +110,11 @@ async def t_off():
     await c.set_ptt(True); a = (c.ptt, c.ptt_keyed); ack[0] = False; await c.set_ptt(False)
     b = (c.ptt, c.ptt_off_pending); ack[0] = True; await c.set_ptt(False)
     check("Icom driver tracks the confirmation", a == (True, True) and b == (False, True) and not c.ptt_off_pending)
+    # command 06 leaves DATA off on the radio: it must follow every time
+    c.profile = {}; c.mode_rev = {"USB": 1}; c.data_mode = True; c.filter_num = 1; c.bcast = lambda *a: None; c._resp_matched_cmd = 0xFB; sent = []
+    c._transact = lambda b, *a, **k: sent.append(b.hex()) or b""
+    await c.set_mode("USB-D"); a = list(sent); sent.clear(); await c.set_mode("USB"); await c.set_mode("USB")
+    check("USB-D: DATA on sent also when it seems on already", a == ["060101", "1a060101"] and sent == ["060101", "1a060000", "060101"], (a, sent))
     r = rigcat.RigCAT.__new__(rigcat.RigCAT); r.sim = False; r.ptt = r.ptt_keyed = r.ptt_off_pending = False
     async def ok(*a): return ""
     async def bad(*a): raise IOError("x")
@@ -170,7 +176,55 @@ def t_rx():
     a.stop_rx(); time.sleep(0.8)
     check("stopped on purpose: stays stopped", not a.rx_active)
 
+async def t_level():
+    """Automatic digital TX level on a pretended radio."""
+    saved = webapp.save_json; webapp.save_json = lambda *a: None
+    def make(knee, meter=True, swr=1.2):
+        f = app(); f.rig.freq, f.rig.mode, f.rig.alc, f.rig.alc_n, f.rig.swr, f.rig.swr_n = 14084000, "USB-D", 0.0, 0, swr, 0
+        f._digi = types.SimpleNamespace(data_ok=lambda: f.rig.mode == "USB-D"); f._level_try = None
+        f.cfg["audio"] = {"txVolume": 4.0}; f._get_band_for_freq = lambda hz: "20m" if 14e6 <= hz < 14.35e6 else "40m"
+        f._SWR_TRIP = A._SWR_TRIP; f.trips = []
+        async def trip(s): f.trips.append(s); f._tune_stop = True
+        f._swr_trip = trip
+        for m in ("_digi_level", "_find_level", "_swr_guard_tick"): setattr(f, m, types.MethodType(getattr(A, m), f))
+        a = f.audio = audio_stream.AudioStream(); a.cfg = f.cfg["audio"]; a.bulk_level = f._digi_level; st = f.st = Stream()
+        def open_tx(device=None):
+            a._tx_stream = st; a.tx_active = True
+            threading.Thread(target=a._webrtc_playback_loop, daemon=True).start(); return True
+        a.start_tx = open_tx
+        async def radio():                    # ALC follows what really reached the sound card
+            while True:
+                await asyncio.sleep(0.12)
+                x = np.frombuffer(st.d[-3840:], "<i2")
+                if f.rig.ptt and len(x):
+                    lvl = np.abs(x.astype(float)).max() / 32767 / 0.12
+                    if meter: f.rig.alc = max(0.0, (lvl / knee - 1) * 100); f.rig.alc_n += 1
+                    f.rig.swr_n += 1; await f._swr_guard_tick()
+        f.task = asyncio.create_task(radio()); return f
+    async def cond(f, secs=20): 
+        await asyncio.wait_for(f._find_level("w1"), secs); f.task.cancel(); return f.cfg["audio"].get("txVolumeBand")
+    f, g, h, k, m = make(2.5), make(50), make(2.5, meter=False), make(2.5, swr=5.0), make(2.5)
+    for x in (f, g, h, k, m): x.online_users["w1"] = {"user_id": "u1"}
+    async def halt(): await asyncio.sleep(1.5); m._tune_stop = True
+    r = await asyncio.gather(cond(f), cond(g), cond(h), cond(k), cond(m), halt())
+    v = (r[0] or {}).get("20m", 0)
+    check("level found just under the ALC, remembered for the band", 2.5 / 1.13 < v <= 2.5 * 1.05 and f.hub.has("zapamiętany"), v)
+    env = np.abs(np.frombuffer(f.st.d, "<i2").astype(float)) / 32767 / 0.12
+    check("tone starts quiet and never far above", env[4800:24000].max() < 0.6 and env.max() < 2.5 * 1.3, (env[4800:24000].max(), env.max()))
+    check("used on that band only", f._digi_level() == v and (setattr(f.rig, "freq", 7074000) or f._digi_level()) == 4.0)
+    check("ALC never moves: nothing saved, advice given", r[1] is None and g.hub.has("ALC nie drgnęło"))
+    check("no ALC reading: ends by itself", r[2] is None and h.hub.has("nie podaje"))
+    check("SWR protection works during the search", r[3] is None and k.trips)
+    check("HALT stops the search, nothing saved", r[4] is None and m.hub.has("przerwane") and m.rig.log[-1] is False and m._level_try is None)
+    f.rig.mode = "USB"; n = len(f.rig.log); await f._find_level("w1")
+    check("not in DATA mode: no transmission", len(f.rig.log) == n and f.hub.has("DATA"))
+    webapp.save_json = saved
+
 async def main():
-    for t in (t_cq, t_ptt, t_off, t_tune): await t()
+    for t in (t_cq, t_ptt, t_off, t_tune, t_level): await t()
 asyncio.run(main()); t_rx()
+# The codes WSJT-X sends (checked tone by tone against its ft8code)
+import ft8_encoder
+check("RR73, RRR, 73 and reports are coded like in WSJT-X", [ft8_encoder._encode_g15(m) for m in ("RR73", "RRR", "73", "-07", "R-07")]
+      == [(32373, False), (32402, False), (32404, False), (32428, False), (32428, True)])
 print("ALL OK" if not fails else f"{fails} FAILED"); sys.exit(bool(fails))

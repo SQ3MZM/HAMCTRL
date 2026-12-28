@@ -42,7 +42,7 @@ async function _startDecodingOLD(source) {
     if (source === 'radio') {
       // Use the radio's existing AudioContext (via window or via _masterGain.context)
       const radioCtx = window._masterGain?.context || window.audioCtx;
-      if (!radioCtx) { _setLog('✗ Brak audio radia — uruchom radio najpierw'); return; }
+      if (!radioCtx) { _setLog(I18n.t('dcw_no_audio')); return; }
       _ctx = radioCtx;
       if (_ctx.state === 'suspended') { try { await _ctx.resume(); } catch(e){} }
 
@@ -251,12 +251,12 @@ function _colorize(text) {
       result += `<span style="color:${color};font-weight:bold;">${_esc(token)}</span>`;
     } else if (_workedCalls.has(_workedKeyCW(TU, window.UI?.getBandName?.(window.AppState?.freq)))) {
       // ALREADY WORKED — gray, so it doesn't tempt the operator (dupe)
-      result += `<span style="color:#888;font-weight:bold;" title="juz w logu">`
+      result += `<span style="color:#888;font-weight:bold;" title="${I18n.t('dcw_in_log')}">`
               + `${_esc(token)}</span>`;
     } else if (_knownCalls.has(TU)) {
       // CONFIRMED by the database (FT8/log/cluster) — a sure match, strong accent
       result += `<span style="color:#0f8;font-weight:bold;text-shadow:0 0 4px rgba(0,255,136,.4);" `
-              + `title="znak potwierdzony">${_esc(token)}</span>`;
+              + `title="${I18n.t('dcw_call_ok')}">${_esc(token)}</span>`;
     } else if (/^[A-R]{2}\d{2}([A-X]{2})?$/i.test(token)) {
       // QTH locator: JO82, KO02, IN77, JO82AA etc.
       result += `<span style="color:#f90;font-weight:bold;">${_esc(token)}</span>`;
@@ -293,7 +293,7 @@ async function capture() {
       body: JSON.stringify({ seconds: 15 })
     });
     const d = await r.json();
-    if (!d.ok) { _setLog('✗ ' + (d.error || 'Blad')); return; }
+    if (!d.ok) { _setLog('✗ ' + (d.error || I18n.t('profile_error_fallback'))); return; }
     // Wait for the recording to finish, then offer the download
     setTimeout(() => {
       _setLog('✓ Nagranie gotowe — pobieram...');
@@ -431,9 +431,9 @@ function openModal() {
   _initDrag();
   refreshKnownCalls();   // a fresh callsign database for coloring
   fetch('/api/deepcw/engine_status').then(r => r.json()).then(d => {
-    if (!d.hasModel)   _setLog('⚠ Model nie pobrany — USTAWIENIA → DeepCW → POBIERZ');
-    else if (!d.ready) _setLog('⏳ Model ładuje się...');
-    else               _setLog(`✓ Gotowy (${d.sizeMB} MB) — wybierz źródło i START`);
+    if (!d.hasModel)   _setLog(I18n.t('dcw_no_model'));
+    else if (!d.ready) _setLog(I18n.t('dcw_loading'));
+    else               _setLog(I18n.t('dcw_ready').replace('{mb}', d.sizeMB));
     // If the decoder is already running on the server (another operator has it
     // open, or we had it open before logging out), sync this window to that
     // state so it shows as active instead of stopped. We register as a viewer
@@ -443,7 +443,7 @@ function openModal() {
       window.WS?.send({ type: 'cw_rx_enable', enabled: true });
       _running = true;
       _updateBtn(true);
-      _setLog('🎧 Aktywny (dekoder już działał — dołączono)');
+      _setLog(I18n.t('dcw_joined'));
     }
   }).catch(() => {});
 }

@@ -415,6 +415,24 @@ class CivRig:
         except Exception as e:
             self.log(f"[civ] set_freq_b write error: {e}")
 
+    async def read_vfo_b(self) -> tuple[int, bool] | None:
+        """(frequency of VFO B, does it have the same mode and DATA setting as
+        VFO A), read from the radio now (CI-V 25/26). None = no answer or a
+        radio without these commands."""
+        if self.sim or not self._ser:
+            return self.freq_b, True
+        if not self.profile.get("has_vfo_b_read", True):
+            return None
+
+        def read():
+            f = self._transact(bytes([0x25, 0x01]), {0x25}, 0.4, sub=0x01)
+            a = self._transact(bytes([0x26, 0x00]), {0x26}, 0.4, sub=0x00)
+            b = self._transact(bytes([0x26, 0x01]), {0x26}, 0.4, sub=0x01)
+            if not all(p and len(p) >= n for p, n in ((f, 6), (a, 3), (b, 3))):
+                return None
+            return bcd_to_freq(f[1:6]), bytes(a[1:3]) == bytes(b[1:3])
+        return await asyncio.to_thread(read)
+
     def set_scope_span(self, span_hz: int) -> bool:
         """Set the waterfall span (Center mode). CI-V: 27 15 [VFO-select][5B BCD LE].
         Returns True only if the radio actually ACKed (0xFB) the command,
@@ -579,7 +597,9 @@ class CivRig:
         # every single USB<->USB-D switch, with the result discarded
         # either way - self.data_mode was set unconditionally regardless
         # of whether the radio actually switched.
-        if self.profile.get("data_mode_supported", True) and is_data != self.data_mode:
+        # Command 06 above may leave DATA off, while data_mode still says "on"
+        # until the poller reads it (1.2 s), so DATA is always sent when wanted.
+        if self.profile.get("data_mode_supported", True) and (is_data or self.data_mode):
             _data_fil_byte = fb if is_data else 0x00
             _data_resp = await asyncio.to_thread(self._transact,
                                     bytes([0x1A, 0x06, 0x01 if is_data else 0x00, _data_fil_byte]),
@@ -595,8 +615,7 @@ class CivRig:
                         "dataMode": self.data_mode})
 
     async def set_ptt(self, on: bool):
-        # FIX (reported live 2026-08-25): "CW i SSB maja piorytet w
-        # nadawaniu, one nie moga nie docierac do radia" — this had the
+        # FIX: a PTT command must never be lost unnoticed. This had the
         # exact same unchecked-ACK bug as send_cw_message's PTT ON did
         # before its fix: self.ptt was set to the REQUESTED state
         # unconditionally, before the CI-V command was even attempted, and
@@ -1321,9 +1340,7 @@ class CivRig:
         if self.sim or not self._ser:
             return True
         cmd = spec["cmd"]
-        # RETRY (2026-10-18, live report: AGC_MODE "od czasu do czasu rzuca
-        # bledem NG" with nothing else happening on the radio at the time -
-        # same bus-contention suspicion as set_ptt's own retry-once above):
+        # RETRY:
         # only retry on a TRUE timeout (p is None, no response of ANY kind -
         # likely swallowed by the background poller or dropped on the wire),
         # never on an explicit 0xFA NG - a genuine rejection means the VALUE
@@ -1336,9 +1353,7 @@ class CivRig:
         ok = p is not None and self._resp_matched_cmd == 0xFB
         if not ok:
             reason = "NG (0xFA)" if self._resp_matched_cmd == 0xFA else "no response even after retry"
-            # VERIFY-BY-READBACK (2026-10-18, live report: "dalej pokazuje
-            # NG ale na pewno dziala" - AGC audibly switched even though the
-            # ACK round-trip failed). Likely story: the FIRST attempt's own
+            # VERIFY-BY-READBACK. Likely story: the FIRST attempt's own
             # ACK actually arrived, just too late (past our 0.4s timeout) -
             # the radio HAD already applied it - and the retry we then sent
             # landed while the radio was still finishing up from the first
@@ -1362,8 +1377,7 @@ class CivRig:
     # (plain 00/01 bytes) worked; setting the Hz value gave NG every time,
     # even after fixing the BCD byte order to match this file's proven
     # frequency convention (freq_to_bcd/bcd_to_freq instead of the
-    # Set-Level-style bcd2). Root cause not found - user decision: drop it
-    # rather than keep chasing it ("nie potrzebujemy tego"). See webapp.py's
+    # Set-Level-style bcd2). Root cause not found, so the feature was dropped. See webapp.py's
     # removed /api/rig/rit comment for the full removal list.
     async def get_capabilities(self) -> dict:
         """
@@ -1769,9 +1783,7 @@ class CivRig:
         it is now gone too, so it also times out. Net effect live: ALC and
         PWR readings went stale/missing independently of each other,
         making them look completely uncorrelated when compared side by
-        side (reported: "ALC 58%/PWR 0%" back to back with "ALC 3%/PWR
-        40%" — each half was a stale leftover from a DIFFERENT instant,
-        not a real simultaneous pair). When 'sub' is given, only a frame
+        side. When 'sub' is given, only a frame
         whose payload[0] == sub can satisfy this wait; a mismatched 15-xx
         frame is left for whichever OTHER transact is actually waiting for it.
         """
@@ -2227,9 +2239,7 @@ class CivRig:
                                 self._telemetry_pending["freqB"] = {"type": "freqB", "freqB": fb}
                 # Split status: CI-V 0F with NO data byte = query (WITH a
                 # data byte = set, see set_split() above) -> response 0F
-                # [00=off, 01=on]. FIX (reported live 2026-08-24: "button
-                # split nie aktualizuje sie podswietleniem i rzeczywistym
-                # odczytem"): split was previously only ever SENT, never
+                # [00=off, 01=on]. FIX: split was previously only ever SENT, never
                 # polled - our own self.split (and the button highlight
                 # every client derives from it) only changed when a client
                 # clicked the button itself. If split got toggled on the
@@ -2291,6 +2301,7 @@ class CivRig:
                     if ap and len(ap) >= 3 and ap[0] == 0x13:
                         alc_raw = bcd2(ap[1:3])
                         alc_pct = min(100.0, max(0.0, alc_raw / 120 * 100))
+                        self.alc, self.alc_n = alc_pct, getattr(self, "alc_n", 0) + 1
                         _dbg_alc = alc_pct
                         _dbg_alc_raw = alc_raw
                         if alc_pct > self._alc_peak:
@@ -2400,7 +2411,7 @@ class CivRig:
                     # the range where the 12-13.8V supply actually
                     # operates). The wrong points gave, e.g. for a real
                     # 13.8V (raw~157), a reading of ~10.6V — exactly the
-                    # kind of low reading that was reported live.
+                    # kind of low reading seen before.
                     vp = self._transact(bytes([0x15, 0x15]), {0x15, 0xFA}, 0.25, sub=0x15)
                     if vp and len(vp) >= 3 and vp[0] == 0x15:
                         v_raw = bcd2(vp[1:3])
@@ -2518,11 +2529,7 @@ class CivRig:
                     # ever switched into DATA mode) gets consumed here, the
                     # code below actively WRITES data_mode=False back and
                     # strips "-D" from self.mode — silently kicking a radio
-                    # that IS in USB-D back to being TRACKED as plain USB
-                    # (symptom reported live: mode=USB in the FT8 TX log,
-                    # PWR stuck low regardless of drive level, because plain
-                    # USB takes modulation from the physical MIC input, not
-                    # from our USB audio at all).
+                    # that IS in USB-D back to being TRACKED as plain USB.
                     dp = self._transact(bytes([0x1A, 0x06]), {0x1A}, 0.3, sub=0x06)
                     if dp and len(dp) >= 2 and dp[0] == 0x06:
                         new_dm = bool(dp[1])
@@ -2726,3 +2733,5 @@ class CivRig:
                 time.sleep(0.5)  # backoff to avoid flooding the log
             t += 0.08
             time.sleep(0.08)
+
+

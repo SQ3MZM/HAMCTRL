@@ -97,14 +97,14 @@ def _cache_static_file(fpath, mime: str) -> tuple:
 # nearly every commit, this one only on an actual release. Keep this in sync
 # with VERSION (repo root) and #define AppVersion in HAMCTRL-installer.iss -
 # all three are bumped together at release time, not per-commit.
-SERVER_VERSION = "2.0.20"
+SERVER_VERSION = "2.0.21"
 
 # Internal per-commit diagnostic marker (see the comment above). Defined
 # once here and printed both at server startup (server.py::amain, so it's
 # visible without needing to transmit anything first) and at first FT8/FT4
 # TX encode below - the two used to be out of sync (only the TX-time print
 # existed despite the comment above claiming "printed at startup").
-BUILD_MARKER = "BUILD-2026-12-24-V2.0.20"
+BUILD_MARKER = "BUILD-2026-12-28-V2.0.21-6"
 
 # ── Update check ──────────────────────────────────────────────────────────────
 # HAMCTRL checks GitHub Releases for a newer version and shows the admin a
@@ -145,6 +145,11 @@ from psk_reporter import PskReporter
 from audit_log import AuditLog
 from auto_backup import AutoBackup, BackupError
 from cty_update import CtyList
+import cty_update
+import contest
+from digi import Digi, LevelFinder
+from contest_templates import TEMPLATES as _TEMPLATES
+CONTEST_TEMPLATES = [contest.check_def(d) for d in _TEMPLATES]
 from tunnel_manager import TunnelManager
 from rotator import Rotator
 from rigcat import RigCAT
@@ -189,8 +194,7 @@ _MOBILE_UA_RE = re.compile(r'Mobi|iPhone|iPod|Android.*Mobile|Windows Phone|Blac
 _CHAT_HISTORY_MAX = 150
 _CHAT_MSG_MAX_LEN = 500
 
-# PTT timing log - zgloszone na zywo (SDR we Wloszech): "wcisniecie PTT nie
-# odrazu transmituje, jest zwloka". Istniejacy pomiar czasu wymiany CI-V przy
+# PTT timing log - do szukania zrodla zwloki miedzy PTT a dzwiekiem. Istniejacy pomiar czasu wymiany CI-V przy
 # PTT byl juz w kodzie, ale TYLKO za flaga VERBOSE i tylko do print() - w
 # spakowanym EXE (bez okna konsoli) nikt tego nie widzi. Osobny maly plik
 # tekstowy, zawsze wlaczony (nie tylko VERBOSE), ten sam wzorzec co
@@ -215,10 +219,7 @@ def _ptt_log_line(msg: str):
     except Exception:
         pass  # logging must never break PTT
 
-# DIAGNOSTIC (2026-10-20, live report: "user nie raz to wystepuje tylko co
-# jakies logowanie widzi duzo za duzo trybow" - checkboxes in KONFIGURACJA
-# show only 4 modes enabled, but on SOME logins the regular user's mode
-# grid shows ~13). Intermittent, not reproduced from static code review
+# DIAGNOSTIC. Intermittent, not reproduced from static code review
 # alone (the save->self.cfg->GET->S.modes path reads correctly on paper) -
 # same reasoning as ptt_timing.log/dxcluster.log above: log every GET
 # /api/config/modes response instead of guessing, so the NEXT occurrence
@@ -257,6 +258,11 @@ _MSG_TYPE_TO_CHANNEL = {
 
     # FT8/FT4/WSJT-X - high volume of decodes and waterfall, only for the FT8 tab
     'ft8_waterfall':     'ft8',
+    # DIGI window
+    'digi_wf':           'digi',
+    'digi_text':         'digi',
+    'digi_info':         'digi',
+    'digi_state':        'digi',
     'wsjtx_decode':      'ft8',
     'wsjtx_clear':       'ft8',
     'wsjtx_status':      'ft8',
@@ -424,7 +430,7 @@ class WSHub:
         # sslproto _do_write). We give it a short timeout: not keeping up
         # = skip it for THIS frame, instead of freezing everyone. Important
         # channels (control, chat) are sent normally.
-        _ephemeral = channel in ("scope", "audio", "ft8_waterfall")
+        _ephemeral = channel in ("scope", "audio", "ft8_waterfall") or msg.get("type") == "digi_wf"
 
         async def _send_one(ws):
             if _ephemeral:
@@ -491,19 +497,7 @@ def qso_to_adif(qso: dict) -> str:
     Frequency: ADIF requires MHz (e.g. 14.074). Our database holds Hz or
     MHz depending on the source (WSJT-X vs manual entry) - we normalize it.
     """
-    freq_raw = str(qso.get("freq", "")).strip()
-    freq_mhz = ""
-    if freq_raw:
-        try:
-            f = float(freq_raw)
-            if f > 1_000_000:        # Hz
-                freq_mhz = f"{f / 1_000_000:.6f}".rstrip("0").rstrip(".")
-            elif f > 1000:           # kHz
-                freq_mhz = f"{f / 1000:.6f}".rstrip("0").rstrip(".")
-            else:                    # already MHz
-                freq_mhz = f"{f:.6f}".rstrip("0").rstrip(".")
-        except (ValueError, TypeError):
-            freq_mhz = ""
+    freq_mhz = qso_db.adif_freq(qso.get("freq"), qso.get("band"))
 
     parts = [
         _adif_field("call",             qso.get("call", "")),
@@ -511,7 +505,8 @@ def qso_to_adif(qso: dict) -> str:
         _adif_field("time_on",          qso.get("time_on", "")),
         _adif_field("time_off",         qso.get("time_off", "")),
         _adif_field("band",             qso.get("band", "")),
-        _adif_field("mode",             qso.get("mode", "")),
+        _adif_field("mode",             qso_db.adif_mode(qso.get("mode", ""))[0]),
+        _adif_field("submode",          qso_db.adif_mode(qso.get("mode", ""))[1]),
         _adif_field("freq",             freq_mhz),
         _adif_field("rst_sent",         qso.get("rst_sent", "")),
         _adif_field("rst_rcvd",         qso.get("rst_rcvd", "")),
@@ -524,7 +519,7 @@ def qso_to_adif(qso: dict) -> str:
         _adif_field("prop_mode",        qso.get("prop_mode", "")),
         _adif_field("sat_name",         qso.get("sat_name", "")),
         _adif_field("sat_mode",         qso.get("sat_mode", "")),
-        _adif_field("freq_rx",          qso.get("freq_rx", "")),
+        _adif_field("freq_rx",          qso_db.adif_freq(qso.get("freq_rx"), qso.get("band_rx"))),
         _adif_field("band_rx",          qso.get("band_rx", "")),
         _adif_field("name",             qso.get("name", "")),
         _adif_field("qth",              qso.get("qth", "")),
@@ -546,6 +541,7 @@ def qso_to_adif(qso: dict) -> str:
         _adif_field("pota_ref",         qso.get("pota_ref", "")),
         _adif_field("sota_ref",         qso.get("sota_ref", "")),
         _adif_field("wwff_ref",         qso.get("wwff_ref", "")),
+        *(_adif_field(t.lower(), v) for t, v in qso_db.contest_adif(qso)),
     ]
     return "".join(p for p in parts if p) + "<eor>"
 
@@ -570,6 +566,7 @@ class App:
         self.users    = get_users()
         self._migrate_plaintext_secrets()
         self.audio    = AudioStream()
+        self.audio.bulk_level = self._digi_level
         self.audio.cfg = self.cfg.get("audio", {})
 
         # Radio audio card auto-detection — if the config has NO RX/TX
@@ -614,7 +611,7 @@ class App:
         # we need to know WHO in order to know when to stop.
         self._ft8_rx_owner_uid: str | None = None
         self._autoqso_uid: str | None = None  # the operator who started the current CQ/auto-QSO
-        # Handoff item E (2026-10-20): candidates collected from the CURRENT
+        # Candidates collected from the CURRENT
         # decode batch when several stations reply to our CQ at once, plus
         # the pending decision task that picks among them after a short
         # collection window (see _decide_best_caller / qso_engine.pick_best_caller).
@@ -626,6 +623,7 @@ class App:
         self._tx_watchdog_task = None  # asyncio Task for auto-off PTT
         self._tune_stop = False  # aborts the Tune tone
         self._tune_active = False
+        self._level_try = None   # LevelFinder at work (automatic digital TX level)
         self._tune_ws = None           # connection that started TUNE
         self._tune_ws_gone = None
         self._ptt_owner = None         # who keyed voice PTT - see _tx_guard_tick
@@ -738,8 +736,8 @@ class App:
         # center of the SSB filter (~1500Hz), instead of near its edge —
         # at the edges the filter attenuates the signal (power drops,
         # ALC/splatter). The VFO is restored after transmitting. The logic
-        # (the invariant on-air-freq = dial+audio) comes from
-        # fake_split_prototype.py. The enabled state is remembered in the config.
+        # (the invariant on-air-freq = dial+audio) is in
+        # _compute_fake_split. The enabled state is remembered in the config.
         self._fake_split_enabled = bool(self.cfg.get("ft8", {}).get("fakeSplit", False))
         self._fake_split_state = None  # dict {dial_hz, audio_hz} to restore after TX, or None
 
@@ -781,6 +779,9 @@ class App:
         # recently scheduled one" — see the comment where it's used in
         # _send_auto_tx/_ft8_tx_sequence_inner (stale-TX-guard).
         self._autoqso_tx_seq = 0
+        self._ft8_on_air = None          # (call_to, report, r_flag) being transmitted now
+        self._call_last_heard = {}       # call -> when its last transmission was decoded
+        self._ft8_early_open = False     # early decodes came, the full window not yet
         self._ft8_decode_mode = "FT8"  # "FT8" or "FT4" — which encoder/timing to use
 
         self.webrtc   = WebRTCAudioReceiver(
@@ -857,9 +858,7 @@ class App:
         # DX Cluster idle watchdog - a cluster connection lives on the
         # backend regardless of open browser tabs (by design, so spots
         # keep flowing in the background - see ClusterManager.get_history).
-        # Without a limit that connection lives FOREVER once started - live
-        # report 2026-10-17 ("ciagle sie rozlancza i laczy") traced to
-        # exactly this: a second HAMCTRL install (closed browser, backend
+        # Without a limit that connection lives FOREVER once started - repeated disconnects were traced to exactly this: a second HAMCTRL install (closed browser, backend
         # connection never torn down) fighting a fresh login with the SAME
         # cluster callsign for the one session DXSpider allows per call.
         self._supervise(lambda: self._dxcluster_idle_watchdog(), "dxcluster_idle_watchdog")
@@ -876,6 +875,7 @@ class App:
         # DXCC country list, refreshed weekly (cty_update.py)
         self._cty = CtyList(PUBLIC / "js" / "cty_data.js", DATA)
         self._supervise(lambda: self._cty_loop(), "cty_update")
+        self._digi = Digi(self)        # DIGI window
         self._upload_lock = asyncio.Lock()
         self._supervise(lambda: self._upload_loop(), "qso_upload")
         self._supervise(lambda: self._stop_request_loop(), "stop_request")
@@ -892,9 +892,7 @@ class App:
             self._supervise(lambda: self._upnp.refresh_loop(), "upnp")
 
     async def _dxcluster_autostart_admins(self):
-        """FIX (2026-10-21, live report: "dx cluster w adminie mial chodzic
-        caly czas ... rano nie dzialalo dopoki ... nie zalogowalem sie jako
-        admin"): auto_connect used to fire ONLY when the user logged in
+        """FIX: auto_connect used to fire ONLY when the user logged in
         (the WS connect handler), so after every server restart (new EXE
         install, reboot) the admin's cluster stayed down until an admin
         opened the page. The admin connection is the one meant to run 24/7
@@ -1170,10 +1168,7 @@ class App:
             # a new version resets it. Opt-in: only if updateEmail is enabled and
             # SMTP is configured.
             already = self.cfg.get("updateEmailedVersion", "")
-            # FIX (reported live 2026-08-26: "widze ze jest nowa wersja ale
-            # zaden mail nie przyszedl" — an update WAS detected, but the
-            # admin had zero visibility into WHY the email silently never
-            # went out). self._update_email_diag now records exactly what
+            # FIX. self._update_email_diag now records exactly what
             # happened on the LAST attempt (or non-attempt), surfaced via
             # /api/update/config -> AdminUpdate._render, instead of only a
             # server-console print nobody watching the UI ever sees.
@@ -1200,9 +1195,7 @@ class App:
         # seeded from the installer's language choice - see data.py's
         # get_cfg and /api/config/lang), NOT a per-admin preference (there
         # is no such stored setting - language in this app is a per-browser
-        # localStorage choice, invisible to the server). Requested live
-        # 2026-08-26: "musi byc po eng lub po polsku w zaleznosci od wersji
-        # HAMCTRL" - a PL-installed HAMCTRL should email in Polish, an
+        # localStorage choice, invisible to the server). A PL-installed HAMCTRL should email in Polish, an
         # EN-installed one in English.
         if self.cfg.get("lang", "pl") == "en":
             subject = f"HAMCTRL — new version {latest} available"
@@ -1362,15 +1355,12 @@ class App:
         relying on the decoded token (which could be stale after an admin
         changes permissions without the user logging in again).
 
-        FIX (2026-09-03, found live right after the granular-permission
-        audit shipped: "zwykly user nie widzi buttona splitu"): a key that
+        FIX (2026-09-03): a key that
         is entirely ABSENT from a user's stored permissions dict used to
         be treated identically to one explicitly set to False - denied.
         That's correct for a key that was ALREADY being enforced (an
         admin who wanted it denied would have unchecked it, which DOES
-        save an explicit False), but wrong for a key like "split" that
-        this session just started enforcing for the first time: it had
-        no real effect before today (the SPLIT button was gated by
+        save an explicit False), but wrong for a key like "split" that was not enforced at first: it had no real effect before (the SPLIT button was gated by
         "freq" instead), so most existing accounts never got an explicit
         permissions.split value saved at all - "never set" here means
         "nobody ever made a decision about this", not "denied". Now: a
@@ -1508,9 +1498,7 @@ class App:
 
     def touch_activity(self, user_id: str):
         """Update the active operator's last-activity timestamp."""
-        # DIAGNOSTIC (2026-10-21, live report: "ja klikalem ... to nie bylo
-        # zanotowane przez serwer" - the operator insists they clicked to
-        # select a station, but still got auto-released as idle) - logs
+        # DIAGNOSTIC - logs
         # every call so we can see whether this ever gets called at all for
         # that click (a frontend path that never sends a WS message would
         # mean nothing reaches here), and if it does, whether
@@ -1535,13 +1523,52 @@ class App:
     # functionality - the real PTT watchdog is the second definition,
     # works independently, and is left unchanged.
 
-    async def _start_tune(self, duration_s: float, tone_hz: float = 1500.0, ws=None):
+    def _digi_level(self) -> float:
+        """Level of digital transmissions: the one being tried, the one found
+        for this band, or the slider in the configuration."""
+        a = self.cfg.get("audio", {})
+        if self._level_try:
+            return self._level_try.level
+        band = self._get_band_for_freq(int(getattr(self.rig, "freq", 0) or 0))
+        return float((a.get("txVolumeBand") or {}).get(band) or a.get("txVolume", 4.0))
+
+    async def _find_level(self, ws):
+        """Digital TX level for this band, set by the radio's ALC. The tone
+        starts quiet, SWR protection stays on, STOP TX and STOP end it."""
+        async def say(msg, level="error"):
+            await self.hub.broadcast({"type": "toast", "level": level, "msg": msg})
+        band = self._get_band_for_freq(int(getattr(self.rig, "freq", 0) or 0))
+        if not self._digi.data_ok():
+            return await say("Przełącz radio w tryb DATA (USB-D)")
+        if self._qso_engine.is_active() or self._cq_task:
+            return await say("Automat FT8 jest włączony — najpierw go zatrzymaj")
+        if not band or self._level_try:
+            return
+        lv = LevelFinder(self._digi_level())
+        await self._start_tune(30.0, 1500.0, ws, lv)
+        if lv.done:
+            v = round(lv.level, 2)
+            self.cfg.setdefault("audio", {}).setdefault("txVolumeBand", {})[band] = v
+            save_json(CFG_F, self.cfg)
+            print(f"[level] {band}: {v}x", flush=True)
+            await say(f"✓ Poziom nadawania digi dla {band}: {v}x — zapamiętany", "success")
+        elif lv.error == "low":
+            await say("⛔ ALC nie drgnęło nawet przy najwyższym poziomie — zwiększ w radiu poziom modulacji USB")
+        elif lv.error == "high":
+            await say("⛔ ALC za wysokie nawet przy najniższym poziomie — zmniejsz w radiu poziom modulacji USB")
+        elif lv.error == "none":
+            await say("⛔ Radio nie podaje wskazań ALC — ustaw poziom suwakiem w konfiguracji")
+        else:
+            await say("Dobieranie poziomu przerwane — nic nie zmieniono", "info")
+
+    async def _start_tune(self, duration_s: float, tone_hz: float = 1500.0, ws=None, lv=None):
         """Transmit a steady tone for duration_s seconds, for ATU tuning.
 
         Same path and same drive level as FT8/FT4: 48 kHz int16 mono, base
         amplitude 0.12, multiplied by txVolume in _webrtc_playback_loop
         (bulk_tx). Holds _ft8_tx_lock so an FT8 transmission can't start on
         top of the tone. Ends on time, on _tune_stop, or when PTT drops.
+        With lv (LevelFinder) the level follows the ALC readings.
         """
         if (self._tune_active or self._ft8_tx_lock.locked() or self.rig.ptt
                 or getattr(self, "_vk_playing", None)):
@@ -1552,6 +1579,7 @@ class App:
             started_audio = False
             self._tune_stop = False
             self._tune_active = True   # SWR protection stays out of the way
+            self._level_try = lv       # ... but not while looking for the level
             self._tune_ws = ws
             self._tune_ws_gone = None
             try:
@@ -1580,14 +1608,27 @@ class App:
                         "msg": "⛔ TUNE: radio nie potwierdziło nadawania"})
                     return
                 await self.hub.broadcast({"type": "tune_status", "active": True,
-                                          "duration": duration_s, "tone": tone_hz})
+                                          "duration": duration_s, "tone": tone_hz, "level": bool(lv)})
                 await self.hub.broadcast({"type": "ptt", "ptt": True})
                 # Paced against a fixed clock, ~100 ms ahead of the sound card,
                 # so STOP takes effect at once.
-                t0 = time.monotonic()
+                t0 = since = time.monotonic()
+                freq, seen = getattr(self.rig, "freq", 0), getattr(self.rig, "alc_n", 0)
                 for i in range(total):
                     if self._tune_stop or not self.rig.ptt:
                         break
+                    if lv:
+                        # Two fresh readings, the first may still be from before the change
+                        now, n = time.monotonic(), getattr(self.rig, "alc_n", 0)
+                        if self.rig.freq != freq:
+                            break
+                        if n >= seen + 2 and now - since > 0.5:
+                            lv.reading(float(self.rig.alc))
+                            since, seen = now, n
+                        elif now - since > 4:
+                            lv.error = "none"
+                        if lv.done or lv.error:
+                            break
                     self.audio.feed_tx_pcm(tone(i))
                     delay = t0 + (i - 5) * 0.02 - time.monotonic()
                     if delay > 0:
@@ -1609,6 +1650,7 @@ class App:
                 if started_audio and self.audio.tx_active:
                     self.audio.stop_tx()
                 self._tune_active = False
+                self._level_try = None
                 self._tune_ws = None
                 await self.hub.broadcast({"type": "ptt", "ptt": False})
                 await self.hub.broadcast({"type": "tune_status", "active": False})
@@ -1736,7 +1778,8 @@ class App:
 
     async def _swr_guard_tick(self):
         r = self.rig
-        if not getattr(r, "ptt", False) or getattr(self, "_tune_active", False):
+        if not getattr(r, "ptt", False) or (
+                getattr(self, "_tune_active", False) and not self._level_try):
             self._swr_hi = 0
             return
         n = getattr(r, "swr_n", 0)
@@ -1760,10 +1803,10 @@ class App:
             f"SWR protection stopped the transmission: SWR {swr:.1f} on {_mhz} MHz (operator {_op})"))
         _ptt_log_line(f"SWR protection: TX stopped at SWR {swr:.1f}")
         self._ft8_tx_abort = True
+        self._autoqso_tx_seq += 1        # also a message waiting for its turn
         self._stop_cq_calling()
         if self._qso_engine.is_active():
             self._qso_engine.abort_qso()
-            self._autoqso_tx_seq += 1
             self._qso_period_locked = False
             await self.hub.broadcast({"type": "auto_qso_status",
                                        "state": "IDLE", "partner": None})
@@ -3056,6 +3099,20 @@ class App:
             save_json(USR_F, self.users)
             return 200, {"ok": True}
 
+        if p == "/api/digi/user" and method in ("GET", "POST"):
+            # Macros and station data of the DIGI window, per operator
+            u_obj = self.find_user_by_id(uid)
+            if not u_obj: return 404, {"error": "Brak konta"}
+            if method == "POST":
+                d = body.get("digi") if isinstance(body.get("digi"), dict) else {}
+                sets = d.get("macros") if isinstance(d.get("macros"), list) else []
+                u_obj["digi"] = {
+                    "macros": [[[str(m[0])[:16], str(m[1])[:400]] if isinstance(m, list) and len(m) == 2 else None
+                                for m in (s if isinstance(s, list) else [])[:8]] for s in (sets + [[]] * 4)[:4]],
+                    "qth": str(d.get("qth") or "")[:40], "rig": str(d.get("rig") or "")[:80]}
+                save_json(USR_F, self.users)
+            return 200, {"ok": True, "digi": u_obj.get("digi") or {}}
+
         if p == "/api/user/tx_eq" and method == "GET":
             u_obj = self.find_user_by_id(uid)
             if not u_obj: return 404, {"error": "Brak konta"}
@@ -3601,6 +3658,7 @@ class App:
             self._audit.add("backup", user.get("username"), client_ip)
             try:
                 _qso_rows = await asyncio.to_thread(qso_db.export_all_rows)
+                _contests = await asyncio.to_thread(qso_db.contest_tables)
             except Exception as _e:
                 # Never hand out a backup that silently lacks the log
                 print(f"[backup] QSO log export error: {_e}", flush=True)
@@ -3613,6 +3671,7 @@ class App:
                 "config": self.cfg,
                 "users": self.users,
                 "qso_log": _qso_rows,
+                "contests": _contests,
             }
 
         if p == "/api/restore" and method == "POST":
@@ -3634,6 +3693,8 @@ class App:
                 self.users = data["users"]
                 save_json(USR_F, self.users)
                 restored.append("users")
+            if isinstance(data.get("contests"), dict):
+                await asyncio.to_thread(qso_db.contest_restore, data["contests"])
             if isinstance(data.get("qso_log"), list) and data["qso_log"]:
                 _ins, _dup, _bad = await self._merge_log(data["qso_log"])
                 restored.append(f"log QSO (+{_ins} nowych, {_dup} juz bylo, {_bad} pominietych)")
@@ -3658,7 +3719,9 @@ class App:
                     return 200, {"ok": True, **res}
                 if body.get("action") == "restore":
                     rows = await asyncio.to_thread(self._backup.read_log, body.get("name"))
+                    contests = await asyncio.to_thread(self._backup.read_contests, body.get("name"))
                     await self._backup_before("restore")
+                    await asyncio.to_thread(qso_db.contest_restore, contests)
                     _ins, _dup, _bad = await self._merge_log(rows)
                     self._audit.add("restore", user.get("username"), client_ip, f"{body.get('name')} +{_ins} QSO")
                     return 200, {"ok": True, "inserted": _ins, "duplicates": _dup, "skipped": _bad}
@@ -4259,8 +4322,7 @@ class App:
 
         # ── Radio features panel (capabilities + admin whitelist) ──────────────
         if p == "/api/rig/features" and method == "GET":
-            # FIX (2026-09-03, live report: "user widzi wylaczone przyciski
-            # typu BK-IN"), REVISED same day: the first version of this fix
+            # FIX, REVISED same day: the first version of this fix
             # made ONLY role=="admin" ever get the admin-shaped response
             # (every detected dynamic action/slider, including DISABLED
             # ones, each tagged with its enabled state - meant for the
@@ -4309,7 +4371,7 @@ class App:
         # back to the "settings" permission when a spec has no "feature"
         # field, so every pre-existing entry keeps today's behavior.
         if p == "/api/rig/adv" and method == "GET":
-            adv_spec = self.rig.profile.get("adv", {})
+            adv_spec = (getattr(self.rig, "profile", None) or {}).get("adv", {})     # none on a Hamlib radio
             values, visible_spec = {}, {}
             for key, spec in adv_spec.items():
                 feat = spec.get("feature")
@@ -4322,7 +4384,7 @@ class App:
 
         if p == "/api/rig/adv" and method == "POST":
             key = str(body.get("key", ""))
-            spec = self.rig.profile.get("adv", {}).get(key.upper())
+            spec = (getattr(self.rig, "profile", None) or {}).get("adv", {}).get(key.upper())
             if spec is None:
                 return 400, {"error": f"Nieznane ustawienie: {key}"}
             feat = spec.get("feature")
@@ -4335,14 +4397,12 @@ class App:
             return 200, {"ok": True}
 
         # REMOVED (2026-10-18): /api/rig/rit GET/POST (RIT/ΔTX, CI-V 0x21).
-        # User decision after live testing: Hz-set gave NG even after fixing
+        # Hz-set gave NG even after fixing
         # the BCD byte order to match this file's proven frequency
-        # convention (freq_to_bcd/bcd_to_freq) - root cause not found, not
-        # worth continuing to chase. Fully removed end-to-end (civ.py's
+        # convention (freq_to_bcd/bcd_to_freq) - root cause not found. Fully removed end-to-end (civ.py's
         # get_rit/_read_rit/set_rit_hz/set_rit_enabled/set_dtx_enabled,
         # advradio.js's rit* functions, the #rit-row UI, the "rit" entry in
-        # rigs/features.py's FEATURES and _BASE_CAPS_CIV) - "zeby po nim
-        # slad nie zostal, nie potrzebujemy tego".
+        # rigs/features.py's FEATURES and _BASE_CAPS_CIV).
 
         # ── CW Keyer (DTR/RTS keying - CAT/cmd-17 retired 2026-08-26) ───────
         # Frontend (cw.js) calls:
@@ -4622,7 +4682,7 @@ class App:
                 return 403, {"error": msg_err}
             rot = self.get_rot(int(m.group(1)))
             if not rot: return 404, {"error": "Rotator nie znaleziony"}
-            # FIX (reported live 2026-08-24): stop() now reports whether the
+            # FIX: stop() now reports whether the
             # write to the port actually succeeded (see the comment on
             # Rotator.stop in rotator.py) - surface that here instead of
             # always claiming success, so the operator gets a real error
@@ -4952,6 +5012,10 @@ class App:
             if not self._can_operate_tx(uid, role):
                 return 403, {"error": "Tylko osoba trzymajaca TRX moze zatrzymac nadawanie"}
             self._ft8_tx_abort = True
+            # Invalidate ANY message already scheduled (waiting for its window
+            # or for the end of the present transmission), automatic or manual:
+            # _ft8_tx_abort alone is cleared when the next one starts.
+            self._autoqso_tx_seq += 1
             self._tune_stop = True
             self._stop_cq_calling()  # stop periodic CQ
             # See the identical block/comment in WS "ft8_tx_stop" above —
@@ -4961,13 +5025,6 @@ class App:
                 print(f"[autoqso] HALT: aborting QSO with {self._qso_engine.partner_call}")
                 self._qso_engine.abort_qso()
                 self._qso_period_locked = False
-                # Invalidate ANY already-scheduled (in-flight, waiting for
-                # its window) automatic transmission to this partner -
-                # without this the stale-TX-guard in _ft8_tx_sequence_inner
-                # had no way to know this was a REAL abort, not just "a
-                # newer action was scheduled" (see the comment at
-                # _autoqso_tx_seq in _send_auto_tx).
-                self._autoqso_tx_seq += 1
                 await self.hub.broadcast({"type": "auto_qso_status",
                                            "state": self._qso_engine.state,
                                            "partner": None})
@@ -5037,6 +5094,7 @@ class App:
                         status["txVolume"] = _py_txvol       # overwrite with the value from config.json (FT8/FT4)
                         status["txVolumeSsb"] = _py_txvol_ssb  # separate multiplier for the SSB microphone
                         status["txGainModeSsb"] = _py_gain_mode_ssb
+                        status["txVolumeBand"] = _py_audio.get("txVolumeBand") or {}
                         return 200, status
                 except Exception as e:
                     print(f"[audio] Rust status error: {e}", flush=True)
@@ -5047,6 +5105,7 @@ class App:
                 _st["txVolume"] = _py_txvol
                 _st["txVolumeSsb"] = _py_txvol_ssb
                 _st["txGainModeSsb"] = _py_gain_mode_ssb
+                _st["txVolumeBand"] = _py_audio.get("txVolumeBand") or {}
             return 200, _st
 
         if p == "/api/audio/detect" and method == "GET":
@@ -5412,6 +5471,14 @@ class App:
                 "filename": f"ALL_{call}_{time.strftime('%Y%m%d')}.TXT",
             }
 
+        if p == "/api/contest" or p.startswith("/api/contest/"):
+            try:
+                return await self._contest_api(p[len("/api/contest"):].strip("/"), method,
+                                               {k: (v[0] if isinstance(v, list) else v) for k, v in query.items()},
+                                               body if isinstance(body, dict) else {}, uid, role)
+            except ValueError as e:
+                return 400, {"ok": False, "error": str(e)}
+
         if p == "/api/qsolog/worked_before" and method == "GET":
             # Check whether a call has already been worked. Optional: band/mode.
             call = query.get("call", "")
@@ -5444,7 +5511,9 @@ class App:
                 await self._backup_before("delete")
             except BackupError as _e:
                 return 500, {"error": f"Log nie zostal skasowany - nie udalo sie zrobic kopii: {_e}"}
-            count = await asyncio.to_thread(qso_db.delete_all, target_uid)
+            _log = query.get("log") or ""
+            if isinstance(_log, list): _log = _log[0]
+            count = await asyncio.to_thread(qso_db.delete_all, target_uid, _log)
             return 200, {"ok": True, "count": count}
 
 
@@ -5502,7 +5571,7 @@ class App:
                 # FIX: my_call (-> ADIF OPERATOR/STATION_CALLSIGN) used to
                 # come ONLY from the frontend (S?.callsign, i.e.
                 # window.AppState.callsign, set async from /api/auth/me).
-                # Reported live: QSOs logged via the quick-log widget
+                # QSOs logged via the quick-log widget
                 # reached CloudLog with NO operator/station callsign at
                 # all, even though the user's profile definitely had one
                 # set — confirmed by exporting the QSO to ADIF and seeing
@@ -5517,6 +5586,7 @@ class App:
                     _u_obj = self.find_user_by_id(uid)
                     body["my_call"] = ((_u_obj or {}).get("callsign")
                                         or user.get("username", ""))
+                self._contest_fill(uid, body)
                 qso = qso_db.add_qso(uid, body)
                 # Push to CloudLog if configured
                 self._upload_qso(uid, qso)
@@ -5624,7 +5694,7 @@ class App:
         if p == "/api/qsolog/stats" and method == "GET":
             f = {k: (v[0] if isinstance(v, list) else v) for k, v in query.items()}
             f = {k: v for k, v in f.items() if v and k in
-                 ("from", "to", "call", "band", "mode", "user_id")}
+                 ("from", "to", "call", "band", "mode", "log", "user_id")}
             filter_uid = f.pop("user_id", None)
             my_grid = (user.get("locator") or self.cfg.get("stationLocator") or LOCATOR or "")
             try:
@@ -5648,7 +5718,7 @@ class App:
             # unexpected query param (token, cache-buster, user_id vs
             # filter_uid, etc.) flows through **filters into list_qsos and
             # can raise a TypeError -> 500.
-            _allowed = {"from", "to", "call", "band", "mode", "filter_uid", "ids"}
+            _allowed = {"from", "to", "call", "band", "mode", "log", "filter_uid", "ids"}
             f = {k: v for k, v in _raw.items() if k in _allowed and v}
             # The frontend sends 'user_id' - map it to 'filter_uid' which the backend knows
             if _raw.get("user_id"):
@@ -5738,6 +5808,8 @@ class App:
             if tx is not None: self.cfg["audio"]["txDevice"] = tx
             if br: self.cfg["audio"]["bitrate"] = int(br)
             if tv is not None:
+                if float(tv) != float(self.cfg["audio"].get("txVolume", 4.0)):
+                    self.cfg["audio"].pop("txVolumeBand", None)   # the slider applies to all bands again
                 self.cfg["audio"]["txVolume"] = float(tv)
                 self.audio.cfg = self.cfg["audio"]
             if tv_ssb is not None:
@@ -5801,8 +5873,7 @@ class App:
                     # device (still "connecting"/"connected" at the WebRTC level -
                     # ICE/DTLS doesn't care there's no audio - just permanently
                     # silent), while FT8 decode/CI-V kept working fine since those
-                    # go through Rust, not this. Reported live as "no audio in the
-                    # new version" right after a device hot-swap.
+                    # go through Rust, not this. Symptom: no audio right after a device hot-swap.
                     if rx is not None:
                         try:
                             self.audio.start_rx(device=rx)
@@ -5904,8 +5975,7 @@ class App:
         # afterward (Admin panel tab, ADMIN.js "admin" key) made _has_perm()
         # checks pass, but every one of the many plain "role == 'admin'"
         # checks scattered through this file stayed blind to it, since they
-        # never looked at permissions at all. Reported live: "granting
-        # someone the admin-panel permission should make them a full admin,
+        # never looked at permissions at all. Granting someone the admin-panel permission makes them a full admin,
         # not a partial one". Re-reading the live user record here (once,
         # per connection) and promoting role locally is far safer than
         # hunting down every "== admin" check in this file individually.
@@ -6024,8 +6094,7 @@ class App:
                 "enabled": self._auto_seq_enabled,
                 "state": self._qso_engine.state,
                 "partner": self._qso_engine.partner_call,
-                # FIX (2026-09-05, reported live: "automat nie odpowiada
-                # wolajacym, dziala tylko manualnie"): _ft8_operator_present
+                # FIX: _ft8_operator_present
                 # is set False by "ft8_timer_expired" (the Tx Watchdog) and
                 # only ever set back True by an explicit "ft8_timer_confirm"
                 # from a client. FT8Timer's "expired, waiting for
@@ -6126,7 +6195,7 @@ class App:
                             # _lock_radio() set it to on acquisition, so the
                             # idle watchdog (_radio_lock_watchdog) effectively
                             # measured "time since PRZEJMIJ TRX", not real
-                            # idleness — exactly the reported symptom. Only
+                            # idleness. Only
                             # exclude messages that fire on their own
                             # (automatic, not user-driven): 'ping' (client
                             # heartbeat, every 30s) and 'subscribe' (sent
@@ -6153,7 +6222,7 @@ class App:
             # control WS reconnects on its own periodically (ordinary
             # network jitter, unrelated to whether audio itself is
             # healthy) - closing RX audio every single time this happened
-            # was reported live as "audio never starts" (confirmed in the
+            # meant that audio never started (confirmed in the
             # log: "close() called from ws_handler", not from an actual
             # WebRTC failure - recv() had 1000+ successful calls with zero
             # errors right before being killed). The old WS-based RX audio
@@ -6173,9 +6242,7 @@ class App:
             # another tab/laptop+phone). If YES - don't stop WSJT-X or
             # release the radio (since they're still online).
             still_online = any(u.get("user_id") == uid for u in self.online_users.values())
-            # FIX (2026-10-22, live report + console screenshots: "serwer
-            # odebral mi posiadanie trx, zastopowal ft8 waterfall i
-            # dekodowanie"): this used to release the radio / stop FT8 the
+            # FIX: this used to release the radio / stop FT8 the
             # INSTANT the user's last WS dropped. The control WS drops and
             # reconnects on its own on ordinary network jitter (see the
             # WebRTC comment above - the screenshot showed exactly such a
@@ -6423,7 +6490,7 @@ class App:
                 print(f"[hamlib-ws] Error: {e}")
             finally:
                 print(f"[hamlib-ws] Disconnected: {peer}")
-        
+
         await session_loop()
         return ws
 
@@ -6565,6 +6632,182 @@ class App:
         return {"ok": True, "rigId": rig_id,
                 "enabledFeatures": self._get_enabled_features(rig_id),
                 "enabledDynamic": self._get_enabled_dynamic(rig_id)}
+
+    # ── Contests (rules and scoring: contest.py, storage: qso_db.py) ─────
+    def _countries(self):
+        """Country lookup, rebuilt when the weekly list changes."""
+        have = getattr(self, "_cc", None)
+        if not have or have[0] != self._cty.version:
+            have = self._cc = (self._cty.version, contest.Countries(cty_update.load(self._cty.path)[1]))
+        return have[1]
+
+    @staticmethod
+    def _next_serial(rules: dict, qsos: list, band: str) -> int:
+        """Number to send now (0 = this contest has none)."""
+        if not rules["serial"]:
+            return 0
+        nums = [int(q["stx"]) for q in qsos if str(q["stx"]).isdigit()
+                and (rules["serial"] == "all" or q["band"].lower() == band.lower())]
+        return max(nums, default=0) + 1
+
+    def _grid_contest(self, uid) -> bool:
+        """The operator's open contest exchanges locators and covers this band."""
+        try:
+            s = qso_db.contest_get(uid) if uid else None
+            return bool(s and not s["ended"] and contest.grid_exchange(s["def"]) and "DG" in s["def"]["modes"]
+                        and (self._get_band_for_freq(int(self.rig.freq or 0)) or "").lower() in s["def"]["bands"])
+        except Exception as e:      # a normal QSO is better than none
+            print(f"[contest] {e}", flush=True)
+            return False
+
+    def _contest_fill(self, uid, body: dict):
+        """A QSO sent for a contest: check whose contest it is and complete it."""
+        cid = str(body.get("contest_id") or "")
+        if cid == "auto":
+            # The open contest, if its rules cover this band and mode
+            s = qso_db.contest_get(uid)
+            cid = s["id"] if s and not s["ended"] and str(body.get("band") or "").lower() in s["def"]["bands"] \
+                and contest.mode_class(body.get("mode")) in s["def"]["modes"] else ""
+        if not cid:
+            for k in ("contest_id", "contest", "stx", "srx", "exch"):
+                body.pop(k, None)
+            return
+        s = qso_db.contest_get(uid, cid)
+        if not s:
+            raise ValueError("Nie ma takich zawodow")
+        rules = s["def"]
+        body["contest_id"] = s["id"]
+        body["contest"] = rules["cabrillo"] or rules.get("en") or rules["name"]
+        body["my_call"], body["my_gridsquare"] = s["call"], s["grid"]
+        ex = body.get("exch") if isinstance(body.get("exch"), dict) else {}
+        body["exch"] = {f["k"]: str(ex[f["k"]]).strip().upper()[:20] for f in rules["fields"]
+                        if ex.get(f["k"]) and f["k"] not in ("rst", "nr", "loc")}
+        if rules["serial"] and not str(body.get("stx") or "").strip():
+            body["stx"] = self._next_serial(rules, qso_db.contest_qsos(uid, cid), str(body.get("band") or ""))
+
+    def _contest_state(self, uid, s: dict, band: str = "", last: int = 50) -> dict:
+        qsos = qso_db.contest_qsos(uid, s["id"])
+        sc = contest.score(s["def"], qsos, s["call"], s["grid"], self._countries(), s["my"])
+        per = sc.pop("per_qso")
+        return {**{k: s[k] for k in ("id", "name", "def", "call", "grid", "my", "station", "started", "ended")},
+                "score": sc, "next": self._next_serial(s["def"], qsos, band),
+                "last": [{**{k: q[k] for k in ("id", "call", "band", "mode", "qso_date", "time_on", "rst_sent", "rst_rcvd",
+                                               "stx", "srx", "gridsquare", "exch")}, **r,
+                          "sent": contest.sent_exchange(s["def"], q, s["my"]), "rcvd": contest.rcvd_exchange(s["def"], q)}
+                         for q, r in list(zip(qsos, per))[-last:][::-1]]}
+
+    async def _contest_api(self, what, method, query, body, uid, role):
+        def text(k, n=60):
+            return re.sub(r"[\x00-\x1f<>]", "", str(body.get(k) or "")).strip()[:n]
+
+        def values(k):
+            v = body.get(k)
+            return {str(a)[:20]: re.sub(r"[\x00-\x1f<>]", " ", str(b)).strip()[:400]
+                    for a, b in list(v.items())[:40]} if isinstance(v, dict) else {}
+
+        if method == "GET" and what == "":
+            return 200, {"active": (qso_db.contest_get(uid) or {}).get("id", ""),
+                         "contests": qso_db.contest_list(uid),
+                         "templates": CONTEST_TEMPLATES, "own": qso_db.tpl_list(uid)}
+        if method == "GET":
+            s = await asyncio.to_thread(qso_db.contest_get, uid, query.get("id", ""))
+            if not s:
+                return 404, {"error": "Nie ma takich zawodow"}
+            if what == "state":
+                return 200, await asyncio.to_thread(self._contest_state, uid, s, query.get("band", ""),
+                                                    0 if query.get("all") else 50)
+            if what == "check":
+                # What a contact with this station would give now
+                q = {"call": query.get("call", "").strip().upper(), "band": query.get("band", ""),
+                     "mode": query.get("mode", ""), "rst_rcvd": "599", "srx": query.get("nr", ""),
+                     "gridsquare": query.get("loc", ""),
+                     "exch": {k: query.get(k, "") for k in ("zone", "itu", "state", "text")}}
+                qsos = await asyncio.to_thread(qso_db.contest_qsos, uid, s["id"])
+                # Zones: as received from this station before, or the usual ones
+                fill = contest.zone_guess(s["def"], q["call"], self._countries())
+                for x in qsos:
+                    if contest.base_call(x["call"]) == contest.base_call(q["call"]):
+                        fill.update({k: x["exch"][k] for k in fill if x["exch"].get(k)})
+                for k, v in fill.items():
+                    q["exch"][k] = q["exch"][k] or v
+                r = contest.score(s["def"], qsos + [q], s["call"], s["grid"], self._countries(), s["my"])["per_qso"][-1]
+                ent = self._countries().get(q["call"])
+                key = contest.dupe_key(s["def"], q)
+                before = [{k: x[k] for k in ("band", "mode", "qso_date", "time_on", "stx", "srx", "gridsquare", "exch")}
+                          for x in qsos if contest.base_call(x["call"]) == contest.base_call(q["call"])][-5:]
+                return 200, {**r, "fill": fill, "dupe": any(contest.dupe_key(s["def"], x) == key for x in qsos),
+                             "country": ent[0] if ent else "", "before": before}
+            if what == "export":
+                qsos = await asyncio.to_thread(qso_db.contest_qsos, uid, s["id"])
+                # Entered on one or three bands: only those count for the score
+                on, fmt = contest.entry_bands(s["station"]), query.get("format", "")
+                sc = contest.score(s["def"], [q for q in qsos if fmt == "edi" or not on or contest.cat_band(q["band"].lower()) in on],
+                                   s["call"], s["grid"], self._countries(), s["my"])
+                year = (qsos[0]["qso_date"] if qsos else s["started"])[:4]
+                name = f"{s['call'].replace('/', '-')}_{contest.file_id(s['def'])}_{year}"
+                band = query.get("band", "").lower()
+                if fmt == "cbr":
+                    out = contest.cabrillo(s["def"], s, qsos, sc, (self._countries().get(s["call"]) or ("",))[0])
+                elif fmt == "edi" and contest.BANDS.get(band, ("",))[0]:
+                    out, name = contest.edi(s["def"], s, qsos, sc, band), f"{name}_{band}"
+                elif fmt == "adi":
+                    out = await asyncio.to_thread(qso_db.export_adif, uid, log=s["id"], dir="asc",
+                                                  contest=contest.adif_info(s["def"], s, qsos, sc))
+                else:
+                    return 400, {"error": "Nieznany format"}
+                return "export", {"body": out.encode("utf-8"), "content_type": "text/plain", "filename": f"{name}.{fmt}"}
+
+        if method == "POST":
+            if not self._has_perm(uid, role, "log"):
+                return 403, {"ok": False, "error": "Brak uprawnien (log QSO)"}
+            act, cid = body.get("action"), str(body.get("id") or "")
+            if act == "start":
+                rules = contest.check_def(body.get("def"))
+                call, grid = text("call", 15).upper(), text("grid", 10).upper()
+                if not re.fullmatch(r"[A-Z0-9/]{3,15}", call):
+                    raise ValueError("Podaj swoj znak")
+                if grid and not contest.grid_pos(grid):
+                    raise ValueError("Niepoprawny lokator")
+                last = qso_db.contest_list(uid)      # station data: as in the previous contest
+                station = values("station") or (qso_db.contest_get(uid, last[0]["id"])["station"] if last else {})
+                for k in ("cat_band", "cat_mode", "cat_overlay", "cat_time", "cat_lines"):    # these differ between contests
+                    station.pop(k, None)
+                cid = qso_db.contest_add(uid, text("name") or rules["name"], rules, call, grid,
+                                         {k.upper(): v.upper() for k, v in values("my").items()}, station)
+                return 200, {"ok": True, "id": cid}
+            if act == "categories":                  # lines for these station data, nothing is saved
+                s = qso_db.contest_get(uid, cid)
+                if not s:
+                    return 404, {"ok": False, "error": "Nie ma takich zawodow"}
+                return 200, {"ok": True, "lines": [f"{k}: {v}" for k, v in contest.categories(
+                    s["def"], values("station"), qso_db.contest_qsos(uid, cid)) if v]}
+            if act == "set":
+                new = {k: text(k) for k in ("name",) if text(k)}
+                if isinstance(body.get("station"), dict): new["station"] = values("station")
+                if isinstance(body.get("my"), dict):
+                    new["my"] = {k.upper(): v.upper() for k, v in values("my").items()}
+                if "open" in body: new["open"] = bool(body["open"])
+                ok = qso_db.contest_set(uid, cid, **new)
+                return (200, {"ok": True}) if ok else (404, {"ok": False, "error": "Nie ma takich zawodow"})
+            if act == "delete":
+                full = body.get("contacts") is True
+                if full:
+                    try:
+                        await self._backup_before("delete")
+                    except BackupError as e:
+                        return 500, {"ok": False, "error": f"Log nie zostal skasowany - nie udalo sie zrobic kopii: {e}"}
+                n = await asyncio.to_thread(qso_db.contest_delete, uid, cid, full)
+                return (200, {"ok": True, "count": n}) if n >= 0 else (400, {"ok": False, "error": "Te zawody maja juz lacznosci - nie mozna ich usunac"})
+            if act == "tpl_save":
+                rules = contest.check_def(body.get("def"))
+                rules["id"] = "my-" + (rules["id"].removeprefix("my-") or secrets.token_hex(4))
+                if len(qso_db.tpl_list(uid)) >= 100:
+                    raise ValueError("Za duzo wlasnych szablonow")
+                qso_db.tpl_save(uid, rules)
+                return 200, {"ok": True, "id": rules["id"]}
+            if act == "tpl_delete":
+                return 200, {"ok": qso_db.tpl_delete(uid, cid)}
+        return 400, {"ok": False, "error": "Nieznana akcja"}
 
     # ── Upload queue to Cloudlog / ClubLog ────────────────
     # Every saved QSO is first noted in the database (qso_db.upload_*) and
@@ -6725,6 +6968,7 @@ class App:
         self._autoqso_tx_seq += 1
         self._tune_stop = True
         self._vk_abort = True
+        self._digi.halt()
         if self.rig.ptt:
             await self._drop_ptt("aktualizacja serwera")
         await self.hub.broadcast({"type": "toast", "msg": "Serwer jest wyłączany na czas aktualizacji"})
@@ -6906,8 +7150,7 @@ class App:
         transmitting on a different band than the one the ATU tuned for
         can damage the final amplifier or an antenna with the wrong impedance.
         """
-        # DIAGNOSTIC (2026-09-02): live-reported the VFO-B swap-read never
-        # ran despite split being on in the UI - this pins down exactly
+        # DIAGNOSTIC (2026-09-02): the VFO-B swap-read never ran despite split being on in the UI - this pins down exactly
         # what this function sees at call time (split state, driver type,
         # profile flag) instead of guessing further.
         print(f"[rig] _is_split_cross_band: split={getattr(self.rig, 'split', None)!r} "
@@ -6956,6 +7199,48 @@ class App:
         print(f"[rig] _is_split_cross_band result: freq_a={freq_a} ({band_a}) "
               f"freq_b={freq_b} ({band_b}) cross={band_a != band_b}", flush=True)
         return (band_a != band_b), band_a, band_b
+
+    def _vfo_refused(self, freq=None, freq_b=None, split=None, swap=False) -> bool:
+        """Would this VFO change move a transmission in progress to another
+        band, or make its split a cross-band one? The checks made before
+        keying are worth nothing if the VFO can be moved afterwards. Changes
+        within the band, and any change while receiving, are allowed."""
+        rig = self.rig
+        if not (getattr(rig, "ptt", False) or getattr(self, "_cw_tx_busy", False)):
+            return False
+        band = lambda hz: self._get_band_for_freq(int(hz))
+        a, b, s = rig.freq, getattr(rig, "freq_b", rig.freq), bool(getattr(rig, "split", False))
+        now = band(b if s else a)
+        if swap:
+            a, b = b, a
+        a = a if freq is None else freq
+        b = b if freq_b is None else freq_b
+        s = s if split is None else bool(split)
+        return band(b if s else a) != now or (s and band(a) != band(b))
+
+    async def _vfo_guard(self, ws, **change) -> bool:
+        """True = the change was refused, and the sender told. The page has
+        already drawn the new frequency and ignores the server's one for a
+        second after its own change, hence the delay before the true state."""
+        if not self._vfo_refused(**change):
+            return False
+        now = time.time()
+        if now - getattr(self, "_vfo_refused_toast_at", 0) > 3.0:
+            self._vfo_refused_toast_at = now
+            await ws.send_json({"type": "toast", "msg": "⛔ Trwa nadawanie — nie można przejść na inne pasmo", "level": "error"})
+
+        async def true_state():
+            await asyncio.sleep(1.2)
+            try:
+                await ws.send_json({"type": "freq", "freq": self.rig.freq})
+                await ws.send_json({"type": "split", "split": bool(self.rig.split), "freqB": self.rig.freq_b})
+            except Exception:
+                pass        # the page is gone
+        old = getattr(self, "_vfo_state_task", None)
+        if old:
+            old.cancel()
+        self._vfo_state_task = asyncio.ensure_future(true_state())
+        return True
 
     def _can_control_radio(self, ws, role: str) -> tuple[bool, str]:
         """Check whether the user may perform a radio-control action.
@@ -7240,8 +7525,7 @@ class App:
         except Exception as e:
             print(f"[rig] CW keying restore on reconnect error: {e}", flush=True)
         # Force the radio's own MON (CI-V 0x45, "Monitor sidetone TX") OFF
-        # on every (re)connect - 2026-09-04, reported live: an operator
-        # heard their own SSB TX audio come back on RX with HAMCTRL's
+        # on every (re)connect (2026-09-04): an operator could hear their own SSB TX audio come back on RX with HAMCTRL's
         # software MON toggle off. Software MON no longer touches this real
         # radio function at all any more (radiofunctions.js's func_mon is
         # now a purely client-side self-monitor, see [[ssb_mic_agc_2026-09-04]])
@@ -7349,14 +7633,11 @@ class App:
             # checks every other control type already gets below (viewer
             # hard-block + radio_lock-for-everyone-else) with no extra code.
             #
-            # webrtc_stop is DELIBERATELY NOT in this set (2026-09-03,
-            # live report: "slysze jak mu mikrofon w tle zbiera... jakby
-            # mu mikrofon sie nie rozlaczyl do konca") - it WAS here
+            # webrtc_stop is DELIBERATELY NOT in this set - it WAS here
             # originally (added alongside webrtc_offer above without
             # thinking it through), which is exactly backwards: a STOP
             # action must never be gated by holding the lock, same
-            # principle already applied everywhere else this session
-            # (ptt:false, ft8_tune_stop). If an operator's radio_lock
+            # principle already applied everywhere else (ptt:false, ft8_tune_stop). If an operator's radio_lock
             # expires/gets force-released WHILE their mic is armed, their
             # browser's webrtc_stop (sent on PTT release or tab close)
             # was being silently rejected here before ever reaching the
@@ -7438,7 +7719,7 @@ class App:
 
         # Ping — reply pong directly to the sender (RTT measurement)
         # FT8/TX actions that are not in _CONTROL_TYPES above (mostly STOP /
-        # automation actions: HALT TX, abort QSO, safety-timer signals).
+        # automation actions: STOP TX, abort QSO, safety-timer signals).
         # 2026-11-14, per the operator: the radio and EVERYTHING tied to
         # transmitting belongs to whoever holds the TRX - everyone else is
         # an observer until they take it. Before this any logged-in tab
@@ -7450,7 +7731,7 @@ class App:
             "ft8_tx_stop", "ft8_tune_stop", "ft8_abort_auto_qso",
             "ft8_toggle_auto_seq", "ft8_timer_expired", "ft8_timer_confirm",
             "wsjtx_tx_start", "wsjtx_tx_stop",
-            "voice_stop",
+            "voice_stop", "digi_halt",
         }
         if t in _HOLDER_ONLY_TYPES and not self._can_operate_tx(uid, role):
             # The safety-timer signals are sent automatically by the page
@@ -7488,6 +7769,9 @@ class App:
                 return
             if not self._is_band_allowed():
                 await ws.send_json({"type": "toast", "msg": "⛔ TX zablokowany — pasmo niedozwolone przez admina", "level": "error"})
+                return
+            if (await self._is_split_cross_band())[0]:
+                await ws.send_json({"type": "toast", "msg": "⛔ TX zablokowany — split między pasmami", "level": "error"})
                 return
             if getattr(self, "_vk_playing", None):
                 return
@@ -7572,6 +7856,8 @@ class App:
                     await ws.send_json({"type": "toast", "msg": "⛔ Zmiana częstotliwości niedostępna dla tego radia", "level": "error"})
                 return
             hz = int(msg.get("freq", self.rig.freq))
+            if await self._vfo_guard(ws, freq=hz):
+                return
             # NOTE (perf): removed the per-freq print — while scrolling
             # the VFO, freq changes ~20x/s, the print was flooding the event loop.
             self.rig.freq = hz
@@ -7654,12 +7940,15 @@ class App:
             # left to protect) for PTT to actually drop before retuning.
             if self._ft8_tx_lock.locked():
                 self._ft8_tx_abort = True
+                self._autoqso_tx_seq += 1      # nothing meant for the old band goes out on the new one
                 for _ in range(20):  # up to ~1s
                     if not self.rig.ptt:
                         break
                     await asyncio.sleep(0.05)
                 print(f"[ft8] QSY: aborted in-flight TX, ptt={self.rig.ptt} before retune")
             hz = int(msg.get("freq", self.rig.freq))
+            if await self._vfo_guard(ws, freq=hz):
+                return
             # The target band must be allowed (same as for CQ/TX) — checked
             # BEFORE changing the radio's state, otherwise the FT8 band
             # list would bypass the admin's block, which the normal band
@@ -7813,8 +8102,7 @@ class App:
                 # whether the TX audio pipeline still had mic audio queued
                 # (WebRTC/network delivery is not instantaneous — there's
                 # always some audio "in flight" that hasn't reached the
-                # sound card yet). Reported live and confirmed via an
-                # independent SDR in Italy (a real on-air effect, not the
+                # sound card yet). Confirmed via an independent SDR receiver (a real on-air effect, not the
                 # local RX-monitor artifact already fixed separately in
                 # ws.js): the tail end of speech was getting CLIPPED — the
                 # carrier dropped before the last queued audio had actually
@@ -7900,6 +8188,8 @@ class App:
             if not self._feature_allowed("split", role):
                 await ws.send_json({"type": "toast", "msg": "⛔ Split niedostępny dla tego radia", "level": "error"})
                 return
+            if await self._vfo_guard(ws, split=msg.get("split"), freq_b=int(msg.get("freqB", self.rig.freq_b))):
+                return
             self.rig.split  = bool(msg.get("split"))
             self.rig.freq_b = int(msg.get("freqB", self.rig.freq_b))
             if not self.rig.sim:
@@ -7921,6 +8211,8 @@ class App:
                 await ws.send_json({"type": "toast", "msg": "⛔ Zmiana VFO-B niedostępna dla tego radia", "level": "error"})
                 return
             hz = int(msg.get("freqB", self.rig.freq_b))
+            if await self._vfo_guard(ws, freq_b=hz):
+                return
             self.rig.freq_b = hz
             if not self.rig.sim and hasattr(self.rig, 'set_freq_b'):
                 try:
@@ -7942,6 +8234,8 @@ class App:
                 await ws.send_json({"type": "toast", "msg": "⛔ Wybór VFO niedostępny dla tego radia", "level": "error"})
                 return
             vfo = "VFOB" if str(msg.get("vfo", "VFOA")).upper() in ("VFOB", "B") else "VFOA"
+            if vfo != getattr(self.rig, "vfo", "VFOA") and await self._vfo_guard(ws, swap=True):
+                return
             self.rig.vfo = vfo
             if not self.rig.sim:
                 try: await self.rig.set_vfo(vfo)
@@ -7966,6 +8260,8 @@ class App:
                 return
             op = msg.get("op", "")
             if op not in ("swap", "equalize"):
+                return
+            if await self._vfo_guard(ws, **({"swap": True} if op == "swap" else {"freq_b": self.rig.freq})):
                 return
             try:
                 if op == "swap":
@@ -8059,6 +8355,9 @@ class App:
             if not self._feature_allowed("autotune", role):
                 await ws.send_json({"type": "toast", "msg": "⛔ Autotune niedostępny dla tego radia", "level": "error"})
                 return
+            if (await self._is_split_cross_band())[0]:
+                await ws.send_json({"type": "toast", "msg": "⛔ TX zablokowany — split między pasmami", "level": "error"})
+                return
             if not self.rig.sim:
                 try:
                     await self.rig.start_tuner_autotune()
@@ -8136,6 +8435,9 @@ class App:
                 _holder = self.radio_lock["callsign"] or self.radio_lock["username"] or "?"
                 await self.hub.broadcast({"type": "toast", "msg": f"⛔ FT8 TX zablokowany — radio ma {_holder}", "level": "error"})
                 return
+            # The same message is on the air right now (a second press)
+            if not is_hound and self._ft8_on_air == (call_to, report, r_flag):
+                return
             # Track WHO last initiated FT8 TX - needed (a) to auto-save
             # finished QSOs to the right log, (b) as a safety net in
             # _ft8_tx_sequence_inner (the automation's continuation must
@@ -8160,11 +8462,25 @@ class App:
                                                    "frozen": self._ft8_tx_frozen})
                 except (ValueError, TypeError):
                     pass  # silently ignore a bad audioFreq
+            # OUR period is the opposite of the one that station transmits in,
+            # whatever message goes first. While the automation works with
+            # another station, its period stays and this message carries its own.
+            is_grid = (len(report) in (4, 6) and report.upper() != "RR73" and
+                       report[:2].isalpha() and report[2:4].isdigit())
+            other_qso = (self._qso_engine.is_active() and
+                         self._qso_engine.partner_call != call_to)
+            tx_period = None
+            if call_to != "CQ":
+                tx_period = self._period_for_call(call_to)
+                if tx_period and self._ft8_tx_period != tx_period and (is_grid or is_hound or not other_qso):
+                    self._ft8_tx_period = tx_period
+                    print(f"[ft8] Period for {call_to}: {tx_period}")
+                    await self.hub.broadcast({"type": "ft8_tx_period", "period": tx_period})
             # If the automation is on and we're sending a grid (Tx2) or a
             # CQ to a specific station — automatically put the engine into
             # CALLING state so the automation can react to the reply without needing a double-click
             if self._auto_seq_enabled and call_to != "CQ" and not is_hound:
-                # FIX (reported live 2026-08-24, RI1FJL/MSHV multistream):
+                # FIX:
                 # this path (manually typing/sending a grid to a NAMED
                 # station, without ever calling CQ or clicking a decoded
                 # row first) never synced the engine's my_call/my_grid to
@@ -8176,8 +8492,7 @@ class App:
                 # comparison silently failed - the automation was
                 # transmitting as the operator's real callsign (taken from
                 # elsewhere) but listening for a DIFFERENT one. Total
-                # silence on replies, with no error, exactly matching
-                # "automat nie reaguje na odpowiedz". Same sync logic as
+                # silence on replies, with no error, so the automation did not react to the reply. Same sync logic as
                 # the other two call sites.
                 _ui = self.online_users.get(ws, {})
                 _ucall = (_ui.get("callsign") or "").strip().upper()
@@ -8197,39 +8512,20 @@ class App:
                 if self._cq_calling:
                     print(f"[cq] Stopping CQ - the user is calling a specific station {call_to}")
                     self._stop_cq_calling()
-                is_grid = (len(report) in (4, 6) and
-                           report[:2].isalpha() and report[2:4].isdigit())
                 print(f"[autoqso] ft8_tx check: auto_seq={self._auto_seq_enabled} call_to={call_to} report={report!r} is_grid={is_grid} state={self._qso_engine.state}")
-                if is_grid and self._qso_engine.state == "IDLE":
+                if is_grid and (other_qso or not self._qso_engine.is_active()):
+                    if other_qso:
+                        print(f"[autoqso] {call_to} called instead of {self._qso_engine.partner_call}")
+                    self._qso_engine.abort_qso()
+                    self._qso_engine.grid_exchange = self._grid_contest(_uuid)
                     self._qso_engine.start_qso(call_to)
                     print(f"[autoqso] Manual TX grid -> auto-start QSO with {call_to}")
-                    # FIX (reported live 2026-08-24: "powinienem ja wolac w
-                    # periodzie 1 a wolam 2, bo inaczej sie na nia
-                    # nakladam") - auto-pick OUR TX period from the last
-                    # time we heard THIS station transmit (see the
-                    # _call_last_heard cache in _ft8_rx_loop), the same way
-                    # _send_auto_tx already does for automatic replies via
-                    # partner_decode. Without this, a manually-initiated
-                    # call to a named station kept whatever period was left
-                    # over from unrelated earlier activity - if that
-                    # happened to match the station's OWN period, every
-                    # transmission collided with theirs on air and neither
-                    # side could ever hear the other.
-                    _lh_epoch = getattr(self, "_call_last_heard", {}).get(call_to.upper())
-                    if _lh_epoch is not None:
-                        _window_s = ft4_encoder.FT4_SLOT_TIME if self._ft8_decode_mode == "FT4" else 15.0
-                        _my_period = self._period_from_epoch(_lh_epoch, _window_s)
-                        if _my_period is not None and self._ft8_tx_period != _my_period:
-                            self._ft8_tx_period = _my_period
-                            print(f"[autoqso] Auto-period for manual call to {call_to}: {_my_period}")
-                            await self.hub.broadcast({"type": "ft8_tx_period", "period": _my_period})
-                        self._qso_period_locked = True
+                    # The period set above holds for the whole QSO; when the
+                    # station has not been heard yet, its first reply sets it.
+                    self._qso_period_locked = tx_period is not None
                     await self.hub.broadcast({"type": "auto_qso_status",
                                                "state": self._qso_engine.state,
                                                "partner": self._qso_engine.partner_call})
-                elif is_grid and self._qso_engine.partner_call == call_to:
-                    # Already have a QSO with this station — do nothing
-                    pass
             # ── CQ: periodic calling (not a one-shot) ──────────────────────
             # When the user calls CQ, we start a loop that repeats CQ every
             # full period (2 windows) until someone answers or the
@@ -8249,9 +8545,7 @@ class App:
                           f"partner={self._qso_engine.partner_call}) before CQ")
                     self._qso_engine.abort_qso()
                     self._autoqso_tx_seq += 1  # see the comment at REST /api/ft8/halt
-                # FIX (2026-09-06, reported live: "czasem CQ leci o 0:00, a
-                # odpowiedz automatu dopiero o 0:45" - a full extra period
-                # (30s) late instead of the normal 0:30). Every OTHER path
+                # FIX. Every OTHER path
                 # that ends a QSO (auto-complete at line ~8253, give-up at
                 # 7860/8019, manual abort at 6639/7009/3677, manual call to
                 # a station at 6955) already unlocks _qso_period_locked -
@@ -8304,10 +8598,7 @@ class App:
                                            "state": self._qso_engine.state,
                                            "partner": None})
                 return
-            # FIX (reported live 2026-08-24: "dlaczego wolam tylko raz a nie
-            # tyle ile idzie zegar" - a station worked by manually typing a
-            # grid and sending, never auto-retransmitted no matter how long
-            # we waited). should_retransmit()'s whole timer is driven by
+            # FIX. should_retransmit()'s whole timer is driven by
             # self._qso_engine.last_tx_at, but record_tx_sent() (the only
             # thing that sets it) used to be called ONLY from _send_auto_tx
             # - the AUTOMATIC reply path. A manually-triggered transmission
@@ -8315,11 +8606,9 @@ class App:
             # should_retransmit() saw last_tx_at=None forever and the retry
             # timer never armed for a QSO that was manually started. Any
             # actual transmission - manual or automatic - should count.
-            if self._qso_engine.is_active():
+            if self._qso_engine.is_active() and self._qso_engine.partner_call == call_to:
                 self._qso_engine.record_tx_sent()
-                # FIX (reported live 2026-08-24: "musze recznie wolac
-                # wszystkie 3 makra... jak je wybiore recznie powinny
-                # zgodnie z zegarem to powtarzac"). record_tx_sent() above
+                # FIX. record_tx_sent() above
                 # fixes WHEN the retry timer fires, but _check_retry_or_giveup
                 # resends self._last_auto_tx_action - which used to be set
                 # ONLY inside _send_auto_tx (the automatic reply path). A
@@ -8332,13 +8621,74 @@ class App:
                 # retried with its own content, same as an automatic one.
                 self._last_auto_tx_action = {'call_to': call_to, 'call_de': call_de,
                                               'report_or_grid': report, 'r_flag': r_flag}
-            asyncio.create_task(self._ft8_tx_sequence(call_to, call_de, report, r_flag))
+            # The latest message wins: a number from the same counter as the
+            # automation, so one still waiting for its window is dropped.
+            asyncio.create_task(self._ft8_tx_sequence(call_to, call_de, report, r_flag,
+                                                      tx_seq=self._reserve_tx_seq(), period=tx_period))
+
+        elif t == "digi_open":
+            self._digi.open(ws)
+            await self.hub.subscribe(ws, ["digi"])
+            await ws.send_json(self._digi.state())
+            await ws.send_json({"type": "digi_text", "text": self._digi.text, "snapshot": True})
+
+        elif t == "digi_close":
+            self._digi.close(ws)
+            await self.hub.unsubscribe(ws, ["digi"])
+
+        elif t == "digi_set":
+            can, why = self._can_control_radio(ws, role)
+            if not can:
+                await ws.send_json({"type": "toast", "msg": f"⛔ {why}", "level": "error"})
+                return
+            if not self._digi.tx_on:
+                self._digi.set(msg)
+            if "mode" in msg and (self._cq_calling or self._qso_engine.is_active()):
+                await ws.send_json({"type": "toast", "level": "warn",
+                                    "msg": "Automat FT8/FT4 nadal pracuje w tle — zatrzymasz go przyciskiem STOP TX w oknie FT8"})
+            await self._digi.send_state()
+            # A mode picked in the window needs the modulation from the computer
+            if "mode" in msg and not self._digi.data_ok() and not self.rig.ptt:
+                await self._ws_msg({"type": "ft8_qsy", "freq": self.rig.freq, "mode": "USB-D"}, ws, role)
+
+        elif t == "digi_send":
+            can, why = self._can_control_radio(ws, role)
+            if can and not self._has_perm(uid, role, "ptt"):
+                can, why = False, "PTT niedostepny (brak uprawnien)"
+            if can and not self._is_band_allowed():
+                can, why = False, "TX zablokowany — pasmo niedozwolone przez admina"
+            if can and (await self._is_split_cross_band())[0]:
+                can, why = False, "TX zablokowany — split między pasmami"
+            if can:
+                why = await self._digi.send(ws, uid, msg.get("text", ""))
+            if why:
+                await ws.send_json({"type": "toast", "msg": f"⛔ {why}", "level": "error"})
+
+        elif t == "digi_split":
+            can, why = self._can_control_radio(ws, role)
+            if can and not self._feature_allowed("split", role):
+                can, why = False, "Split niedostępny dla tego radia"
+            if can and not (self._has_perm(uid, role, "freq") and self._feature_allowed("freq_set", role)):
+                can, why = False, "Zmiana VFO-B niedostepna (brak uprawnien)"
+            if can:
+                try:
+                    why = await self._digi.split(bool(msg.get("on")))
+                except Exception as e:
+                    print(f"[digi] split: {e!r}", flush=True)
+                    why = "Radio nie potwierdziło ustawienia VFO B"
+            if why:
+                await ws.send_json({"type": "toast", "msg": f"⛔ {why}", "level": "error"})
+
+        elif t == "digi_halt":
+            self._digi.halt()
 
         elif t == "ft8_tx_stop":
             # Stop TX from the frontend (HALT button, safety timer expiry).
             # Stops periodic CQ and the current transmission.
             print("[ft8] ft8_tx_stop - stopping TX and CQ")
+            self._digi.halt()
             self._ft8_tx_abort = True
+            self._autoqso_tx_seq += 1  # see the comment at REST /api/ft8/halt
             self._tune_stop = True
             self._stop_cq_calling()
             # ALSO stop the QSO automation engine, not just the physical TX
@@ -8353,7 +8703,6 @@ class App:
                 print(f"[autoqso] HALT: aborting QSO with {self._qso_engine.partner_call}")
                 self._qso_engine.abort_qso()
                 self._qso_period_locked = False
-                self._autoqso_tx_seq += 1  # see the comment at REST /api/ft8/halt
                 await self.hub.broadcast({"type": "auto_qso_status",
                                            "state": self._qso_engine.state,
                                            "partner": None})
@@ -8365,7 +8714,7 @@ class App:
             except Exception:
                 pass
 
-        elif t == "ft8_tune":
+        elif t in ("ft8_tune", "digi_level"):
             # Transmit a steady 1500Hz tone for X seconds, for ATU/antenna tuning.
             # The user can abort by sending ft8_tune_stop.
             # Note: cross-band split and radio_lock are checked.
@@ -8375,6 +8724,11 @@ class App:
                 return
             if not self._has_perm(uid, role, "ptt"):
                 await ws.send_json({"type": "toast", "msg": "⛔ TUNE niedostepny (brak uprawnien)", "level": "error"})
+                return
+            # The level found applies to every operator, like the slider in
+            # the configuration, so it needs the same permission.
+            if t == "digi_level" and not self._has_perm(uid, role, "settings"):
+                await ws.send_json({"type": "toast", "msg": "⛔ Poziom nadawania ustawia administrator", "level": "error"})
                 return
             cross, band_a, band_b = await self._is_split_cross_band()
             if cross:
@@ -8388,7 +8742,8 @@ class App:
             if not self._is_band_allowed():
                 await ws.send_json({"type": "toast", "msg": "⛔ TX zablokowany — pasmo niedozwolone przez admina", "level": "error"})
                 return
-            self._tune_task = asyncio.ensure_future(self._start_tune(duration, tone_hz, ws))
+            self._tune_task = asyncio.ensure_future(
+                self._find_level(ws) if t == "digi_level" else self._start_tune(duration, tone_hz, ws))
 
         elif t == "ft8_tune_stop":
             self._tune_stop = True
@@ -8700,6 +9055,7 @@ class App:
             _recv_epoch = msg.get("recvEpoch")
             _partner_decode = ({"recvEpoch": _recv_epoch, "snr": msg.get("snr", 0)}
                                 if _recv_epoch is not None else None)
+            self._qso_engine.grid_exchange = self._grid_contest(user_uid)
             start_result = self._qso_engine.start_qso(call_de, initial_decode=_initial)
             await self.hub.broadcast({"type": "auto_qso_status",
                                        "state": self._qso_engine.state,
@@ -8769,6 +9125,8 @@ class App:
             mode = msg.get("mode", "FT8")
             if mode not in ("FT8", "FT4"):
                 return
+            if mode != self._ft8_decode_mode:
+                self._call_last_heard = {}      # the windows have another length now
             self._ft8_decode_mode = mode
             print(f"[ft8] Decode mode set to: {mode}")
             # Forward to Rust — change the decode mode
@@ -9040,9 +9398,9 @@ class App:
         """Computes Fake Split: how much to shift the VFO (dial) so the TX
         audio lands near the center of the SSB filter (~1500Hz) while
         preserving the invariant on-air-freq = dial + audio (must be
-        identical before and after). Logic is 1:1 with
-        fake_split_prototype.py (tested there separately, dry, without
-        touching the radio, before being wired into the TX path here).
+        identical before and after). The calculation does not
+        touch the radio;
+        the VFO is moved by _apply_fake_split_before_tx.
 
         Returns a dict: on_air_hz, split_needed, new_dial_hz, new_audio_hz,
         restore_dial_hz (= dial_hz, what to restore to after transmitting)."""
@@ -9127,7 +9485,7 @@ class App:
         await self.hub.broadcast({"type": "ft8_tx_freq", "freqHz": self._ft8_tx_freq_hz,
                                    "frozen": self._ft8_tx_frozen})
 
-    async def _ft8_tx_sequence(self, call_to: str, call_de: str, report: str, r_flag: bool = False, auto_respond: bool = False, tx_seq: int = None):
+    async def _ft8_tx_sequence(self, call_to: str, call_de: str, report: str, r_flag: bool = False, auto_respond: bool = False, tx_seq: int = None, period: int = None):
         """
         A mutex wrapper around _ft8_tx_sequence_inner — prevents two
         transmissions from running in parallel (e.g. the automation +
@@ -9140,9 +9498,9 @@ class App:
         the end nothing is lost, it just possibly shifts by one cycle).
         """
         async with self._ft8_tx_lock:
-            await self._ft8_tx_sequence_inner(call_to, call_de, report, r_flag, auto_respond=auto_respond, tx_seq=tx_seq)
+            await self._ft8_tx_sequence_inner(call_to, call_de, report, r_flag, auto_respond=auto_respond, tx_seq=tx_seq, period=period)
 
-    async def _ft8_tx_sequence_inner(self, call_to: str, call_de: str, report: str, r_flag: bool = False, auto_respond: bool = False, tx_seq: int = None):
+    async def _ft8_tx_sequence_inner(self, call_to: str, call_de: str, report: str, r_flag: bool = False, auto_respond: bool = False, tx_seq: int = None, period: int = None):
         """
         The full FT8 transmit sequence: encode -> wait for the 15s UTC
         window -> PTT ON -> stream audio (20ms chunks via feed_tx_pcm) ->
@@ -9163,9 +9521,7 @@ class App:
             print(f"[ft8] TX held back — radio taken over by another operator "
                   f"({self.radio_lock.get('callsign') or self.radio_lock.get('username')})")
             return
-        # FIX (2026-10-21, live report: "nagle mi sie zatrzymal wodospad ft8
-        # i stracilem radio" - the idle watchdog's 20min auto-release fired
-        # mid-automation). _ws_msg's activity-touch (see its own big comment
+        # FIX. _ws_msg's activity-touch (see its own big comment
         # on this same bug class) only fires on a WS message FROM the
         # browser - once FT8 automation is running unattended (the whole
         # point of it), the operator may not click anything for well over
@@ -9186,6 +9542,7 @@ class App:
                 "msg": f"⛔ FT8/FT4 TX zablokowany — split cross-band ({band_a} RX / {band_b} TX). Wylacz split.",
                 "level": "error"})
             return
+        band_checked = self._get_band_for_freq(int(self.rig.freq))
         # Don't clear the abort flag if periodic CQ was just stopped
         # (stop/timer) — otherwise this transmission would ignore the stop
         # request and keep transmitting.
@@ -9218,7 +9575,7 @@ class App:
             # the backend correctly skipped the stale retry both times, but
             # the misleading popup made it look like the automation "went
             # crazy" and wanted to resend after the QSO was already logged.
-            if auto_respond and call_to != "CQ" and tx_seq is not None:
+            if call_to != "CQ" and tx_seq is not None:
                 if tx_seq != self._autoqso_tx_seq:
                     print(f"[autoqso] TX '{call_to} {call_de} {report}' stale "
                           f"(tx_seq={tx_seq}, current={self._autoqso_tx_seq}) — skipping early")
@@ -9245,8 +9602,9 @@ class App:
             # Use the pre-generated PCM if it matches (call_to/call_de/report)
             cache = self._pre_pcm_cache
             if (cache and cache[0] == call_to and cache[1] == call_de and
-                    cache[2] == report):
-                # cache: (call_to, call_de, report, pcm, dur, ldpc_valid)
+                    cache[2] == report and
+                    cache[6:] == (r_flag, self._ft8_tx_freq_hz, is_ft4)):
+                # cache: (call_to, call_de, report, pcm, dur, ldpc_valid, r_flag, freq, is_ft4)
                 pcm_bytes = cache[3]
                 duration = cache[4]
                 _cached_ldpc = cache[5] if len(cache) > 5 else None
@@ -9274,7 +9632,8 @@ class App:
             # acknowledgment) from a plain first report — this was the
             # root cause of a bug where the wrong macro button got
             # highlighted for replies like "R-18".
-            display_report = f"R{report}" if r_flag else report
+            # A locator is a separate word: "R KO02".
+            display_report = (f"R {report}" if report[:1].isalpha() else f"R{report}") if r_flag else report
             display_text = f"{call_to} {call_de} {display_report}"
 
             # Make sure audio TX playback is running (self.audio.start_tx,
@@ -9300,58 +9659,37 @@ class App:
             # Determine the start of the next window of our period (1 or 2)
             # Period 1: windows 0, 2, 4... (even windows) — xx:00/30 for FT8
             # Period 2: windows 1, 3, 5... (odd windows) — xx:15/45 for FT8
-            # SHARED logic (manual TX and automation): if "now" falls
-            # INSIDE our own window (self._ft8_tx_period), transmit
-            # IMMEDIATELY — regardless of how many seconds into this window
-            # we already are — as long as there's enough time left in the
-            # window for the WHOLE transmission (duration, ~12.64s FT8 /
-            # ~4.5s FT4). Only if there ISN'T room for it anymore (or we're
-            # in the partner's window at all) do we wait for the next
-            # occurrence of our parity.
-            #
-            # The EARLIER VERSION rejected a window once a fixed 1.5s
-            # threshold from its start had passed (regardless of how much
-            # time was actually left) and then waited a WHOLE EXTRA PERIOD
-            # (up to 30s) — in practice clicking a station 1-2s "too late"
-            # (while still having ~13-14s of margin in the window!) delayed
-            # a manual QSO start by over half a minute, even though the
-            # window itself was still fully usable. The correct criterion
-            # is the physical "does the transmission fit", not an arbitrary
-            # fixed reaction-time threshold.
+            # If "now" falls INSIDE our own window, we may still transmit at
+            # once: the message stays on the clock and only its beginning is
+            # missing, which the error correction restores. Measured with
+            # WSJT-X as the receiver: FT8 without the first 4 s is read down to
+            # -17 dB, FT4 without the first 1.5 s down to -11 dB and without 2 s
+            # at -6 dB. (Sent whole but late, it is not read at all from 3 s in
+            # FT8 and 1.5 s in FT4: the receiver does not look that far.)
+            # Later than that, we wait for our next window; the one in between
+            # belongs to the partner, who would not hear us while transmitting.
+            late_cap_s = 2.0 if is_ft4 else 4.0
+            tx_period = period or self._ft8_tx_period
             full_period_s = window_s * 2
-            offset = 0.0 if self._ft8_tx_period == 1 else window_s
+            offset = 0.0 if tx_period == 1 else window_s
             pos_in_full = now % full_period_s
             if pos_in_full < offset:
                 # We're in the partner's window, BEFORE our window starts
                 wait_s = offset - pos_in_full
             elif pos_in_full < offset + window_s:
-                # We're in OUR window. Transmitting "late" into a window
-                # isn't free even when the window has physical room for the
-                # full duration (handoff 2026-10-20, live report: "potrafi
-                # przesunac odpowiedz za 2,3 periody" / barely any replies
-                # landing in time): a receiver's own decoder only searches a
-                # DT range of roughly -0.5..+1.5s around the nominal start -
-                # a reply starting noticeably later than that is at serious risk of being
-                # missed even though OUR window had room for it (FT8's full
-                # margin is window_s-duration=2.36s, FT4's is ~3.0s - both
-                # well past that ~1.5s decode-search margin). So: only start
-                # immediately if the window both HAS room for the whole
-                # transmission AND we're not already past this cap into it;
-                # otherwise treat it the same as "doesn't fit" and wait for
-                # the next occurrence of our parity instead of going out
-                # late and likely unheard.
-                _LATE_START_CAP_S = 1.5
-                remaining = offset + window_s - pos_in_full
-                pos_in_our_window = window_s - remaining
-                if remaining >= duration and pos_in_our_window <= _LATE_START_CAP_S:
+                pos_in_our_window = pos_in_full - offset
+                if pos_in_our_window <= late_cap_s:
                     wait_s = 0.0
+                    window_start = now - pos_in_our_window
                 else:
-                    wait_s = remaining + full_period_s - window_s
+                    wait_s = full_period_s - pos_in_our_window
             else:
                 # We're already in the partner's window AFTER ours — wait
                 # for the next occurrence of our parity
                 wait_s = full_period_s - pos_in_full + offset
-            print(f"[ft8] TX period={self._ft8_tx_period} auto={auto_respond}, "
+            if wait_s > 0:
+                window_start = now + wait_s
+            print(f"[ft8] TX period={tx_period} auto={auto_respond}, "
                   f"position={pos_in_window:.1f}s, dur={duration:.1f}s, waiting {wait_s:.2f}s")
             await self.hub.broadcast({"type": "ft8_tx_status", "status": "waiting",
                                        "text": display_text,
@@ -9377,6 +9715,9 @@ class App:
                 if self._ft8_tx_abort:
                     print("[ft8] TX aborted while waiting for the window")
                     await self.hub.broadcast({"type": "ft8_tx_status", "status": "done"})
+                    return
+                if call_to != "CQ" and tx_seq is not None and tx_seq != self._autoqso_tx_seq:
+                    print(f"[ft8] '{display_text}' replaced by a newer message")
                     return
                 await asyncio.sleep(min(0.1, remaining))
 
@@ -9417,20 +9758,37 @@ class App:
             # SCHEDULED. If ANY newer automatic action has been scheduled
             # since then (regardless of what state that left the engine
             # in), this one is by definition stale. Doesn't apply to CQ
-            # (auto_respond=False for periodic CQ) or manual TX (tx_seq=None then).
-            if auto_respond and call_to != "CQ" and tx_seq is not None:
+            # (periodic CQ has no number). A manual message takes its number
+            # from the same counter: whichever was chosen last goes out.
+            if call_to != "CQ" and tx_seq is not None:
                 if tx_seq != self._autoqso_tx_seq:
                     print(f"[autoqso] TX '{call_to} {call_de} {report}' stale "
                           f"(tx_seq={tx_seq}, current={self._autoqso_tx_seq}) — skipping")
                     await self.hub.broadcast({"type": "ft8_tx_status", "status": "done"})
                     return
 
+            # The checks above are up to 30 s old: the VFO may have been moved or
+            # split switched on since then, also on the radio itself.
+            band_now = self._get_band_for_freq(int(self.rig.freq))
+            split_band = (self._get_band_for_freq(int(self.rig.freq_b))
+                          if getattr(self.rig, "split", False) else band_now)
+            if band_now != band_checked or split_band != band_now or not self._is_band_allowed():
+                print(f"[ft8] TX cancelled: band {band_checked} -> {band_now}, split {split_band}")
+                await self.hub.broadcast({"type": "toast", "level": "warn",
+                                          "msg": "Pasmo zmienione — nadawanie FT8/FT4 odwołane"})
+                return
+
             import time as _ttt
             _t0 = _ttt.time()
             _pos = _t0 % (ft4_encoder.FT4_SLOT_TIME if is_ft4 else 15.0)
             print(f"[ft8] before PTT: position in window={_pos:.3f}s")
+            ptt_was_on = True       # also when keying fails: the finally below unkeys
             await self.rig.set_ptt(True)
-            ptt_was_on = True
+            self._ft8_on_air = (call_to, report, r_flag)
+            # The retry timer counts windows from the one BEFORE our
+            # transmission, also when it was ordered late or long before.
+            if self._qso_engine.is_active() and self._qso_engine.partner_call == call_to:
+                self._qso_engine.last_tx_at = window_start - 1.0
             print(f"[ft8] PTT ON took: {(_ttt.time()-_t0)*1000:.0f}ms")
             await self.hub.broadcast({"type": "ptt", "ptt": True})
             print(f"[ft8] TX START: '{call_to} {call_de} {report}' ({duration:.2f}s) DT={_pos:.2f}s")
@@ -9469,6 +9827,11 @@ class App:
             # without this the drop discarded 239/248 frames ("backlog") and
             # a 4.94s signal was left as 160ms of buzz -> zero power/ALC,
             # FT8 never made it on air.
+            late_s = _ttt.time() - window_start
+            if late_s > 0.3:
+                pcm_bytes = self._cut_start(pcm_bytes, late_s)
+                duration = len(pcm_bytes) / 96000
+                print(f"[ft8] Late by {late_s:.2f}s: sending the remaining {duration:.2f}s")
             self.audio.bulk_tx = True
             chunks_sent = 0
             for chunk in ft8_encoder.chunk_pcm_bytes(pcm_bytes, chunk_samples=960):
@@ -9504,12 +9867,14 @@ class App:
             print(f"[ft8] ERROR while transmitting: {e}")
             await self.hub.broadcast({"type": "ft8_tx_status", "status": "error", "error": str(e)})
         finally:
-            self.audio.bulk_tx = False  # restore anti-lag for WebRTC voice
-            try:
-                await self.rig.set_ptt(False)
-                await self.hub.broadcast({"type": "ptt", "ptt": False})
-            except Exception as e:
-                print(f"[ft8] ERROR while turning off PTT: {e}")
+            self._ft8_on_air = None
+            if ptt_was_on:      # a cancelled message must not unkey a voice transmission
+                self.audio.bulk_tx = False  # restore anti-lag for WebRTC voice
+                try:
+                    await self.rig.set_ptt(False)
+                    await self.hub.broadcast({"type": "ptt", "ptt": False})
+                except Exception as e:
+                    print(f"[ft8] ERROR while turning off PTT: {e}")
             # Fake Split: VFO moves back right after PTT OFF (no-op if
             # split wasn't applied for this transmission).
             await self._restore_fake_split_after_tx()
@@ -9605,7 +9970,7 @@ class App:
         AUTOMATION state machine, and my_call is only ever set from the
         two places that arm auto-answer/CQ (see the comments at those two
         assignment sites). A fully manual QSO (macros sent by hand,
-        automation never engaged this session) never touches my_call at
+        automation never engaged) never touches my_call at
         all, so it would stay at its startup placeholder forever - meaning
         AP's highest-value hypothesis ("addressed to MY call") would
         either never fire or fire against the WRONG callsign.
@@ -9649,10 +10014,7 @@ class App:
         _window_s = ft4_encoder.FT4_SLOT_TIME if self._ft8_decode_mode == "FT4" else 15.0
         _retry_period_s = 2 * _window_s
         _max_retries = 4
-        # DIAGNOSTIC (added 2026-08-27, reported live: "nadawanie nie jest
-        # zgodne z dekodami tylko 3 razy idzie dobrze przerwa i zdowu
-        # nadajemy" - a retry cycle silently slipped by a full extra period
-        # even though OTHER stations' decodes were arriving throughout).
+        # DIAGNOSTIC.
         # This function only runs when SOME decode triggers it (see the
         # docstring/callers) - there's no real clock - so a gap in these
         # lines directly shows whether the check simply wasn't being
@@ -9668,7 +10030,7 @@ class App:
                       f"elapsed={_elapsed:.1f}s/{_retry_period_s:.0f}s "
                       f"retry_count={self._qso_engine.retry_count}/{_max_retries} "
                       f"last_action={'set' if self._last_auto_tx_action else 'MISSING'}")
-        # FIX (handoff item F, 2026-10-20): should_retransmit_slot (slot-grid
+        # FIX (2026-10-20): should_retransmit_slot (slot-grid
         # count), not should_retransmit (continuous elapsed duration) - see
         # its docstring in qso_engine.py for why the continuous version can
         # drift a retry by a whole slot depending on exactly when a
@@ -9697,8 +10059,7 @@ class App:
                 # last_tx_at) until that whole burst drains - so EVERY
                 # decode in the burst saw should_retransmit() still True and
                 # called note_retry() again, burning the 4-try budget in far
-                # fewer than 4 real 30s periods (reported live: "wychodzi
-                # ze jakos 2 razy tylko" instead of the intended 4).
+                # fewer than 4 real 30s periods.
                 # Resetting last_tx_at here closes that window.
                 self._qso_engine.record_tx_sent()
                 print(f"[autoqso] No reply from "
@@ -9754,9 +10115,7 @@ class App:
             # parsing would lose that (or parse nonsense, e.g. "RR73" as a
             # callsign). A dedicated translator is used instead.
             if m.get("isDxpedition"):
-                # Diagnostic (reported live 2026-08-24: "automat nie
-                # reaguje na multistream, w logu nic nie ma" - RI1FJL,
-                # MSHV Multi Answering). The generic per-decode print
+                # Diagnostic. The generic per-decode print
                 # below is disabled for perf (20-40 decodes/sec), but
                 # type-0.1/multistream decodes are rare - printing every
                 # ONE of these costs nothing and is the only way to see
@@ -9822,7 +10181,8 @@ class App:
                 # off, 3-5 tries when enabled); ours is always on because
                 # the automation runs unattended and must free up for the
                 # next caller.
-                await self._check_retry_or_giveup()
+                if not m.get("early"):      # the partner may still be decoded in this window
+                    await self._check_retry_or_giveup()
                 return
 
             if result.get("action") == "give_up":
@@ -9845,11 +10205,7 @@ class App:
 
             if result.get("action") == "new_caller":
                 call_de = result["call_de"]
-                # Handoff item E (2026-10-20, live report: "na 10 wybranych
-                # stacji tylko raz udalo sie zmiescic w czasie" / the
-                # automation used to grab the FIRST decoded reply instead of
-                # the best one when several stations answer our CQ in the
-                # same batch). Rather than starting the QSO immediately on
+                # Rather than starting the QSO immediately on
                 # the first 'new_caller' seen, collect candidates for a
                 # short window and let _decide_best_caller choose.
                 # on_decode() is pure here (doesn't mutate engine state for
@@ -9875,8 +10231,7 @@ class App:
                 return
 
             if result.get("action") == "partner_busy":
-                # FIX (reported live 2026-08-24, working an MSHV "Multi
-                # Answering"/multistream DXpedition): this used to
+                # FIX: this used to
                 # abort_qso() INSTANTLY the moment the partner replied to
                 # ANYONE else, on the assumption that a normal 1:1 station
                 # can only run one exchange at a time, so that's proof
@@ -9940,9 +10295,7 @@ class App:
             rst_rcvd = rst_rcvd[1:]
         rst_sent = self._qso_engine.partner_report_sent or ""
         if not rst_sent:
-            # FIX (2026-09-03, live report: "nasze rpts jest nie
-            # wypelniony w logu, najczesciej kiedy ktos nam odpowie po
-            # jakis czas od naszego podawania raportu"): if our own
+            # FIX: if our own
             # silence give-up timer (_check_retry_or_giveup) already
             # abandoned this QSO and the partner's delayed confirmation
             # then arrived and resumed it as a fresh "new caller" (see
@@ -9964,8 +10317,7 @@ class App:
         # unattended used to get skipped and QSOs were lost).
         try:
             from datetime import datetime as _dtx, timezone as _tzx
-            # FIX (2026-08-26, reported: correspondents' logged
-            # times differ from ours by up to several minutes):
+            # FIX:
             # this used to log qso_date/time_on as the moment
             # the QSO COMPLETED (right after sending our final
             # 73), not when it STARTED. WSJT-X/JTDX freeze
@@ -9976,8 +10328,7 @@ class App:
             # the first REAL two-way exchange, not the first
             # call attempt).
             #
-            # FOLLOW-UP FIX (reported live 2026-08-26: "wolalem
-            # RI1FJL cale QSO trwa 5min? tyle ile wolalem"):
+            # FOLLOW-UP FIX:
             # the first version of this fix used
             # self._qso_engine.started_at, which is set the
             # moment WE start CALLING a station (start_qso()) -
@@ -10032,8 +10383,13 @@ class App:
                     "gridsquare": _grid or "",
                     "my_call": self._qso_engine.my_call or "",
                     "my_gridsquare": self._qso_engine.my_grid or "",
-                    "source": "auto",
+                    "source": "auto", "contest_id": "auto",
                 }
+                try:
+                    self._contest_fill(_uid, _new)
+                except Exception as e:      # the contact matters more
+                    _new.pop("contest_id", None)
+                    print(f"[contest] QSO logged outside the contest: {e}", flush=True)
                 try:
                     _saved = qso_db.add_qso(_uid, _new)
                 except Exception:
@@ -10075,7 +10431,7 @@ class App:
         # will answer whoever calls next.
 
     async def _decide_best_caller(self):
-        """Handoff item E (2026-10-20): after a short collection window,
+        """After a short collection window,
         pick the best of the candidates gathered in self._cq_candidates
         (see the 'new_caller' branch in _process_auto_qso above) and start
         the QSO with that one only - collect replies, then pick by priority,
@@ -10094,6 +10450,11 @@ class App:
         # into the window-timing cap (item B, ~1.5s).
         _COLLECT_WINDOW_S = 0.3
         await asyncio.sleep(_COLLECT_WINDOW_S)
+        # Callers from the early decode: weaker ones are still to come, and
+        # our window has not started yet, so choosing now would gain nothing.
+        _win = ft4_encoder.FT4_SLOT_TIME if self._ft8_decode_mode == "FT4" else 15.0
+        while self._ft8_early_open and _win * 0.6 < time.time() % _win < _win - 0.4:
+            await asyncio.sleep(0.05)
         candidates = list(self._cq_candidates.values())
         self._cq_candidates = {}
         if not candidates:
@@ -10123,14 +10484,13 @@ class App:
             print(f"[cq] {call_de} replied to CQ - stopping CQ, starting QSO")
             self._stop_cq_calling()
         print(f"[autoqso] Auto-starting QSO with {call_de} (idle)")
+        self._qso_engine.grid_exchange = self._grid_contest(self._autoqso_uid)
         start_result = self._qso_engine.start_qso(call_de, initial_decode=parsed)
         if start_result and start_result.get("action") == "reply":
             await self._dispatch_auto_reply(start_result, m,
                                              tx_seq=self._reserve_tx_seq())
             if start_result.get("qso_complete"):
-                # FIX (2026-09-03, live report: "nasze rpts jest nie
-                # wypelniony w logu" / QSOs not ending up in the log at
-                # all): a QSO can complete on its VERY FIRST exchange right
+                # FIX: a QSO can complete on its VERY FIRST exchange right
                 # here - e.g. our own silence give-up timer (MAX_REPORT_REPEATS
                 # / should_give_up) already abandoned a stalled QSO with
                 # this station, and their delayed confirmation then arrives
@@ -10159,7 +10519,7 @@ class App:
         where another task could slip in if the number were reserved only here)."""
         if result.get("needs_measured_report"):
             result = dict(result)  # nie mutuj oryginalnego dict z silnika
-            # FIX (reported live 2026-08-26): reuse the ALREADY FROZEN
+            # FIX: reuse the ALREADY FROZEN
             # report if one exists for this QSO, instead of recomputing
             # from the current decode's SNR every time. needs_measured_report
             # fires again whenever the partner repeats their grid/report
@@ -10198,6 +10558,20 @@ class App:
                                    "rstSent": rst_sent, "rstRcvd": rst_rcvd})
         await self._send_auto_tx(result, partner_decode=m, tx_seq=tx_seq)
 
+    @staticmethod
+    def _cut_start(pcm: bytes, seconds: float) -> bytes:
+        """48 kHz mono int16 without its first seconds, with a 10 ms fade-in
+        so that the start in the middle of a tone does not click."""
+        x = np.frombuffer(pcm, dtype=np.int16)[int(seconds * 48000):].copy()
+        n = min(480, len(x))
+        x[:n] = x[:n] * (0.5 - 0.5 * np.cos(np.pi * np.arange(n) / 480))
+        return x.tobytes()
+
+    def _period_for_call(self, call: str):
+        """Our TX period for a station heard before, None when it was not."""
+        window_s = ft4_encoder.FT4_SLOT_TIME if self._ft8_decode_mode == "FT4" else 15.0
+        return self._period_from_epoch(self._call_last_heard.get(call.upper()), window_s)
+
     def _period_from_epoch(self, recv_epoch, window_s: float):
         """Computes OUR TX period (1 or 2) from the exact (fractional)
         RECEIVE timestamp of the decode (recvEpoch, set ONCE in
@@ -10211,15 +10585,10 @@ class App:
         "partner's period" from that and taking the opposite landed back
         on the partner's window, one too many).
 
-        UPDATE (2026-10-20, early-decode handoff): rx_loop.rs now wakes
-        ~0.9-1.0s BEFORE the window boundary instead of 0.3s after it (see
-        rx_loop.rs's early_s), so recv_epoch can land either just before or
-        just after the boundary depending on exact timing - no longer
-        reliably "already in the next window" the way the original
-        settle-after-boundary design guaranteed. The +0.15*window_s shift
-        in the calculation below compensates for that, mapping an
-        early-arriving result to the same (next/our-reply) window the old
-        settle-after design used to guarantee on its own.
+        Rust decodes a window twice (see rx_loop.rs): early, from 11.8 s
+        (FT8) or 5.0 s (FT4), and again about 1 s before its end, so the
+        result can come before or after the boundary. The shift by 35 % of
+        a window maps all of that to the NEXT (= our reply) window.
 
         recvEpoch is set ONCE on receive, so the result is stable
         regardless of when this code later runs (instant automation vs a
@@ -10230,12 +10599,7 @@ class App:
         if recv_epoch is None:
             return None
         try:
-            # Rust decodes EARLY now (wake ~0.9s before the window end, see
-            # rx_loop.rs early_s), so the result can arrive just BEFORE the
-            # boundary (still inside the partner's window). Shift by 15% of
-            # a window so any arrival from ~window_end-1s up to ~1.85
-            # windows after the start maps to the NEXT (= our reply) window.
-            window_idx = int((float(recv_epoch) + 0.15 * window_s) // window_s)
+            window_idx = int((float(recv_epoch) + 0.35 * window_s) // window_s)
         except (TypeError, ValueError):
             return None
         return 1 if (window_idx % 2 == 0) else 2
@@ -10303,7 +10667,7 @@ class App:
               f"{action['report_or_grid']} (r_flag={action.get('r_flag', False)})")
 
         # Dedup — don't send the same message twice in a row.
-        # FIX (handoff 2026-10-20): the key used to be just (call_to,
+        # FIX (2026-10-20): the key used to be just (call_to,
         # report_or_grid), missing r_flag - a plain report ("-10") and its
         # later R-prefixed acknowledgment ("R-10", same report_or_grid
         # value, r_flag=True) collided on this key. If the automation sent
@@ -10355,7 +10719,7 @@ class App:
             # Keep ldpc_valid in the cache - otherwise, when the cache is
             # reused, debug={} and the code falsely warns ldpc_valid=None
             # (even though the PCM is valid).
-            self._pre_pcm_cache = (ct, cd, rg, pcm, dur, _dbg.get("ldpc_valid"))
+            self._pre_pcm_cache = (ct, cd, rg, pcm, dur, _dbg.get("ldpc_valid"), rf, freq_hz, is_ft4)
             print(f"[ft8] PCM ready ({dur:.2f}s, gen={(_pt.time()-_t)*1000:.0f}ms, "
                   f"ldpc_valid={_dbg.get('ldpc_valid')})")
         except Exception as e:
@@ -10447,6 +10811,11 @@ class App:
                     # once per cycle regardless of which handler last
                     # changed the state). See ap.rs/build_hypotheses in Rust.
                     await self._sync_ap_hints()
+                    self._ft8_early_open = False
+                    # The whole window is known now: time to see whether the
+                    # partner stayed silent (early decodes do not decide that).
+                    if msg.get("n_results") and self._auto_seq_enabled and self._ft8_operator_present:
+                        await self._check_retry_or_giveup()
                     continue
 
                 if msg.get("type") != "wsjtx_decode":
@@ -10461,6 +10830,8 @@ class App:
                 # _period_from_epoch). Set ONCE, here, so it's independent
                 # of how long the operator later takes to click the station.
                 msg["recvEpoch"] = time.time()
+                if msg.get("early"):
+                    self._ft8_early_open = True
 
                 # Running total for internal use. The old per-message log was
                 # throttled (first 10, then every 20th), which looked like the
@@ -10555,19 +10926,17 @@ class App:
                 # handler above) - without this the operator had to figure
                 # out and set the period by hand every time, or risk
                 # transmitting in the SAME period as the station they're
-                # calling (real on-air collision, reported live 2026-08-24:
-                # "powinienem ja wolac w periodzie 1 a wolam 2, bo inaczej
-                # sie na nia nakladam"). The odd/even period pattern is
+                # calling. The odd/even period pattern is
                 # absolute (tied to UTC time, not relative to when we heard
                 # them), so even a STALE cached epoch from minutes ago still
                 # correctly says which period that station uses, as long as
                 # they haven't switched mid-session (atypical).
                 try:
-                    _sender_call = (msg.get("call_de") or "").strip().upper()
+                    # In a Fox message call_de is the second Hound, not the sender
+                    _sender_call = ((msg.get("senderCall") if msg.get("isDxpedition") else msg.get("call_de"))
+                                    or "").strip().upper()
                     if _sender_call and not _sender_call.startswith("<"):
-                        _lh = getattr(self, "_call_last_heard", None)
-                        if _lh is None:
-                            _lh = self._call_last_heard = {}
+                        _lh = self._call_last_heard
                         if len(_lh) > 1000:
                             _lh.clear()
                         _lh[_sender_call] = msg["recvEpoch"]
@@ -10614,6 +10983,7 @@ class App:
         no one is looking at the tab.
         """
         WF_INTERVAL_S = 0.2
+        level = waterfall.Leveler((waterfall.F_MAX - waterfall.F_MIN) / waterfall.N_BINS, WF_INTERVAL_S)
         while True:
             await asyncio.sleep(WF_INTERVAL_S)
             try:
@@ -10626,13 +10996,13 @@ class App:
                 db_column = await loop.run_in_executor(
                     None, waterfall.compute_waterfall_column, samples,
                     waterfall.N_BINS, waterfall.F_MIN, waterfall.F_MAX, native_rate)
-                quantized = waterfall.quantize_for_transport(db_column)
+                row = await loop.run_in_executor(None, level.column, db_column, bool(self.rig.ptt))
                 await self.hub.broadcast({
                     "type": "ft8_waterfall",
                     "fMin": waterfall.F_MIN,
                     "fMax": waterfall.F_MAX,
                     "nBins": waterfall.N_BINS,
-                    "data": quantized,
+                    "data": row.tolist(),
                 })
             except Exception as e:
                 print(f"[waterfall] ERROR: {e}")
@@ -10658,6 +11028,8 @@ class App:
         if action_id.startswith("vfo_"):
             vfo_name = "VFOA" if action_id == "vfo_a" else "VFOB" if action_id == "vfo_b" else None
             if vfo_name:
+                if vfo_name != getattr(self.rig, "vfo", "VFOA") and await self._vfo_guard(ws, swap=True):
+                    return
                 self.rig.vfo = vfo_name  # state also in sim
                 if not self.rig.sim and hasattr(self.rig, "set_vfo"):
                     try:
@@ -10758,8 +11130,7 @@ class App:
                                      "msg": f"⚠ Nie udało się ustawić {param}", "level": "error"})
                 return
 
-        # Diagnostic (reported live 2026-08-23/24 as "phone slider changes
-        # the radio audibly, but www never updates") — print exactly who
+        # Diagnostic — print exactly who
         # is about to receive the ack, so the next server log paste tells
         # us whether www's connection is even in the recipient set
         # (auth/subscription problem) or receives it but doesn't redraw
@@ -11306,10 +11677,7 @@ Panel www &#8594; <b>&#127908; TX mikrofon</b> przed nadawaniem FT8
                 headers=headers,
             )
         else:
-            # DIAGNOSTIC (2026-09-21, reported live: "co ~7 dni caly uklad
-            # sie rozjezdza, strona robi sie biala, wszystkie zakladki znikaja
-            # - ale strona logowania jest OK" - no logs were saved to confirm
-            # a cause). login.html has its CSS inline and needs no other
+            # DIAGNOSTIC. login.html has its CSS inline and needs no other
             # file - index.html/mobile.html depend on public/css/style.css
             # and public/js/*.js loading correctly, which is consistent with
             # "only the main app is affected". The app is a PyInstaller
@@ -11341,3 +11709,20 @@ Panel www &#8594; <b>&#127908; TX mikrofon</b> przed nadawaniem FT8
             if idx.is_file():
                 return web.Response(body=idx.read_bytes(), content_type="text/html")
             return web.Response(status=404, text="Not Found")
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+

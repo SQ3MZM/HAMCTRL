@@ -97,7 +97,7 @@ function startEdit(id) {
   document.getElementById('cw-edit-id').value    = id;
   document.getElementById('cw-edit-label').value = m.label;
   document.getElementById('cw-edit-text').value  = m.text;
-  document.getElementById('cw-edit-title').textContent = `Makro F${id}`;
+  document.getElementById('cw-edit-title').textContent = I18n.t('cw_ed_macro_n').replace('{n}', id);
   modal.style.display = 'flex';
   document.getElementById('cw-edit-text').focus();
 }
@@ -124,7 +124,7 @@ async function _saveMacros() {
     });
   } catch(e) {
     console.warn('[cw] macro save failed:', e);
-    window.UI?.showToast('✗ Nie udało się zapisać makra', 'error');
+    window.UI?.showToast(I18n.t('cw_err_macro'), 'error');
   }
 }
 
@@ -141,7 +141,7 @@ async function sendMacro(id) {
 
 async function sendText(text, extra = {}) {
   if (cwActive) { stopCW(); return; }
-  // FIX (reported live 2026-08-24): cwActive used to flip true only once
+  // FIX: cwActive used to flip true only once
   // the 'cw_sending' WS broadcast echoed back from the server. A repeat
   // tap/keypress fired BEFORE that echo arrived (any real network RTT -
   // worse on mobile/LTE) still saw cwActive===false, fell through to a
@@ -153,9 +153,7 @@ async function sendText(text, extra = {}) {
   // request is in flight now correctly stops it instead of racing a
   // second send.
   cwActive = true;
-  // FIX (reported live 2026-08-24: "cw makro sie zwiesilo, w ogole nie
-  // reaguje" - every tap after this just re-sent /api/cw/stop with no
-  // effect). The optimistic cwActive=true above has no recovery path if
+  // FIX. The optimistic cwActive=true above has no recovery path if
   // the fetch itself throws (dropped connection, server restart mid-
   // request) - the old code had no try/catch here, so an exception left
   // cwActive stuck true FOREVER: every later tap saw cwActive===true and
@@ -193,7 +191,7 @@ async function sendText(text, extra = {}) {
     if (r.status === 401) {
       cwActive = false;
       clearTimeout(_cwSafetyTimer);
-      window.UI?.showToast('✗ CW: brak autoryzacji — zaloguj się ponownie', 'error');
+      window.UI?.showToast(I18n.t('cw_err_auth'), 'error');
       return;
     }
     const res = await r.json();
@@ -203,7 +201,7 @@ async function sendText(text, extra = {}) {
       // stuck thinking a transmission is running when none is.
       cwActive = false;
       clearTimeout(_cwSafetyTimer);
-      window.UI?.showToast('✗ CW: ' + (res.error || 'błąd'), 'error');
+      window.UI?.showToast('✗ CW: ' + (res.error || I18n.t('profile_error_fallback')), 'error');
     }
     // res.ok === true: DELIBERATELY leave cwActive=true and the safety
     // timer RUNNING here - the fetch resolving successfully only means
@@ -216,7 +214,7 @@ async function sendText(text, extra = {}) {
   } catch (e) {
     cwActive = false;
     clearTimeout(_cwSafetyTimer);
-    window.UI?.showToast('✗ CW: błąd połączenia — ' + e.message, 'error');
+    window.UI?.showToast(I18n.t('cw_err_conn') + e.message, 'error');
   }
 }
 
@@ -293,7 +291,7 @@ function handleWS(msg) {
 }
 
 // ── Function keys (2026-11-14) ────────────────────────────────────────────────
-//   FT8/WSJT-X tab:  F1-F6 = FT8 macros Tx1-Tx6, Esc = HALT TX
+//   FT8/WSJT-X tab:  F1-F6 = FT8 macros Tx1-Tx6, Esc = STOP TX
 //   RADIO tab:       F1-F15 = CW macros, Esc = stop CW
 // Before, F1-F15 sent CW macros from EVERY tab (F1 in the FT8 tab keyed
 // a CW macro), and the Esc line sat after "if (!f) return" so it never ran.

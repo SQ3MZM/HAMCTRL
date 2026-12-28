@@ -53,8 +53,8 @@ tor FT8/FT4 (dekoder + enkoder), **bez WSJT-X/JTDX**.
 (`wsjtx.js`) renderuje okno RX i panel automatyki**.
 
 - `qso_engine.py` — silnik stanu pojedynczego QSO + kolejka "Call 1st".
-  Ma pełne pokrycie testami w `test_qso_engine.py` (uruchamiane jako
-  skrypt, nie pytest: `python test_qso_engine.py`, wymaga
+  Ma pełne pokrycie testami w `tests/test_qso_engine.py` (uruchamiane jako
+  skrypt, nie pytest: `python tests/test_qso_engine.py`, wymaga
   `PYTHONIOENCODING=utf-8` w tej powłoce Windows, inaczej pada na
   polskich znakach w konsoli). **Każda naprawa w tym silniku powinna
   dostać swój test w tym pliku.**
@@ -107,7 +107,7 @@ tor FT8/FT4 (dekoder + enkoder), **bez WSJT-X/JTDX**.
 
 - Naprawiać **jedną rzecz naraz**. Po każdej zmianie w `qso_engine.py`
   lub w logice automatyki w `webapp.py`: uruchomić
-  `PYTHONIOENCODING=utf-8 python test_qso_engine.py` i commitować
+  `PYTHONIOENCODING=utf-8 python tests/test_qso_engine.py` i commitować
   dopiero gdy testy przechodzą.
 - Nie dodawać abstrakcji/refaktoringu wykraczającego poza zgłoszony
   problem — ten plik jest już duży i gęsty, punktowe poprawki są tu

@@ -1,8 +1,9 @@
 """E-mails come in the right language, also through a real MIME message.
 Nothing is sent - SMTP is replaced by a fake.
 
-Run: PYTHONIOENCODING=utf-8 python test_emails.py
+Run: PYTHONIOENCODING=utf-8 python tests/test_emails.py
 """
+import _root
 import asyncio, re, smtplib, sys
 import webapp
 box = []

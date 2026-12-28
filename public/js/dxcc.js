@@ -531,7 +531,7 @@ for (const key of _SORTED_KEYS) {
 // There are 340+ current DXCC entities - the table above only spans the
 // ~150 most commonly worked ones, by design (see the file header). Name
 // matching against ONLY that table therefore still misses the flag for
-// anything outside it (reported live: this happened for Andorra before
+// anything outside it (this happened for Andorra before
 // it was added above, and will keep happening for any other DXCC entity
 // not in that list). Flags are mechanically derivable from a plain
 // ISO 3166-1 alpha-2 code (2 "regional indicator" chars) - so instead of

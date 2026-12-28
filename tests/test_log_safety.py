@@ -1,8 +1,9 @@
 """Nothing may lose the QSO log: automatic copies, restore, rescue file and
 the Cloudlog/ClubLog upload queue. Works on a temporary folder only.
 
-Run: PYTHONIOENCODING=utf-8 python test_log_safety.py
+Run: PYTHONIOENCODING=utf-8 python tests/test_log_safety.py
 """
+import _root
 import asyncio, os, pathlib, sqlite3, sys, tempfile, time, zipfile
 import qso_db as q
 import webapp

@@ -10,6 +10,8 @@ window.SrvMsg = (function () {
 'use strict';
 
 const EN = {
+  'Pasmo zmienione — nadawanie FT8/FT4 odwołane': 'Band changed — FT8/FT4 transmission cancelled',
+  'Automat FT8/FT4 nadal pracuje w tle — zatrzymasz go przyciskiem STOP TX w oknie FT8': 'The FT8/FT4 automation is still running in the background — stop it with STOP TX in the FT8 window',
   // login, accounts
   'Błędne dane logowania': 'Wrong username or password',
   'Wymagane logowanie': 'Please log in',
@@ -45,6 +47,31 @@ const EN = {
   'Nie można odebrać roli admina ostatniemu aktywnemu adminowi': 'The last active admin cannot lose the admin role',
   'Nie można dezaktywować ostatniego aktywnego admina': 'The last active admin cannot be deactivated',
   'Brak uid': 'Missing user id',
+  // RTTY / PSK
+  'PTT niedostepny (brak uprawnien)': 'PTT not available (no permission)',
+  'zly format': 'wrong format', 'brak nazwy': 'no name', 'brak pasm albo emisji': 'no bands or modes',
+  'zle pole wymiany {}': 'wrong exchange field {}', 'zly mnoznik {}': 'wrong multiplier {}', 'zly warunek {}': 'wrong condition {}',
+  'Nie ma nic do nadania': 'Nothing to transmit',
+  'Trwa nadawanie': 'Transmitting',
+  'Przełącz radio w tryb DATA (USB-D)': 'Switch the radio to DATA mode (USB-D)',
+  'Automat FT8 jest włączony — najpierw go zatrzymaj': 'The FT8 automation is on — stop it first',
+  'Trwa nadawanie — najpierw je zatrzymaj': 'Transmitting — stop it first',
+  '⛔ Nie udało się otworzyć karty dźwiękowej TX': '⛔ Could not open the TX sound card',
+  '⛔ Radio nie potwierdziło nadawania': '⛔ The radio did not confirm transmitting',
+  'To radio nie pozwala ustawić VFO B z programu — włącz split na radiu': 'This radio does not let the program set VFO B — switch split on at the radio',
+  'Radio nie potwierdziło ustawienia VFO B': 'The radio did not confirm the setting of VFO B',
+  'VFO B ma inny tryb niż A — wyłącz i włącz SPLIT w tym oknie': 'VFO B has another mode than A — switch SPLIT off and on in this window',
+  'Split niedostępny dla tego radia': 'Split not available for this radio',
+  '⛔ Trwa nadawanie — nie można przejść na inne pasmo': '⛔ Transmitting — can\'t move to another band',
+  '⛔ TX zablokowany — split między pasmami': '⛔ TX blocked — split across bands',
+  'TX zablokowany — split między pasmami': 'TX blocked — split across bands',
+  // contests
+  'Nie ma takich zawodow': 'No such contest',
+  'Podaj swoj znak': 'Enter your callsign',
+  'Niepoprawny lokator': 'Invalid locator',
+  'Za duzo wlasnych szablonow': 'Too many own templates',
+  'Te zawody maja juz lacznosci - nie mozna ich usunac': 'This contest already has contacts - it cannot be deleted',
+  'Szablon zawodow: {}': 'Contest template: {}',
   // permissions
   'Brak uprawnien': 'No permission',
   'Brak uprawnień': 'No permission',
@@ -103,6 +130,12 @@ const EN = {
   '⛔ FT8/FT4 TX zablokowany — split cross-band ({} RX / {} TX). Wylacz split.': '⛔ FT8/FT4 TX blocked — cross-band split ({} RX / {} TX). Switch split off.',
   '⛔ TUNE zablokowany — split cross-band ({} RX / {} TX)': '⛔ TUNE blocked — cross-band split ({} RX / {} TX)',
   '⛔ TUNE niedostepny (brak uprawnien)': '⛔ TUNE not available (no permission)',
+  '✓ Poziom nadawania digi dla {}: {}x — zapamiętany': '✓ Digital TX level for {}: {}x — remembered',
+  '⛔ ALC nie drgnęło nawet przy najwyższym poziomie — zwiększ w radiu poziom modulacji USB': '⛔ The ALC did not move even at the highest level — raise the USB modulation level in the radio',
+  '⛔ ALC za wysokie nawet przy najniższym poziomie — zmniejsz w radiu poziom modulacji USB': '⛔ The ALC is too high even at the lowest level — lower the USB modulation level in the radio',
+  '⛔ Radio nie podaje wskazań ALC — ustaw poziom suwakiem w konfiguracji': '⛔ The radio does not report the ALC — set the level with the slider in the configuration',
+  '⛔ Poziom nadawania ustawia administrator': '⛔ The TX level is set by the administrator',
+  'Dobieranie poziomu przerwane — nic nie zmieniono': 'Level search stopped — nothing was changed',
   '⛔ TUNE: trwa nadawanie — najpierw je zatrzymaj': '⛔ TUNE: a transmission is in progress — stop it first',
   '⛔ TUNE: nie udało się otworzyć karty dźwiękowej TX': '⛔ TUNE: could not open the TX sound card',
   '⛔ TUNE: radio nie potwierdziło nadawania': '⛔ TUNE: the radio did not confirm transmitting',
@@ -306,7 +339,7 @@ function text(s) {
 /** Translate the readable fields of a server message, in place. */
 function tr(d) {
   if (!d || typeof d !== 'object' || document.documentElement.lang !== 'en') return d;
-  if (/^(chat|cw|deepcw)/.test(d.type || '')) return d;      // somebody's own words
+  if (/^(chat|cw|deepcw|digi)/.test(d.type || '')) return d;      // somebody's own words
   for (const f of FIELDS) if (typeof d[f] === 'string') d[f] = text(d[f]);
   if (Array.isArray(d.restored)) d.restored = d.restored.map(text);
   return d;

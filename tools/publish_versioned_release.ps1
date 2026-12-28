@@ -1,27 +1,19 @@
 # publish_versioned_release.ps1
 # Publishes a REAL, numbered public release (vX.Y.Z, read from the VERSION
-# file) to GitHub Releases - separate from publish_release.ps1's rolling
-# "latest" tag, which stays exactly as-is for the internal build-machine ->
-# test-machine update.bat workflow (fast dev-cycle test builds, not meant to
-# be a real version history).
-#
-# This is what actually makes the app's own update-check useful: webapp.py
-# compares SERVER_VERSION against the tag_name of GET /repos/.../releases/latest
-# on GitHub - that call returns the most recently PUBLISHED non-prerelease
-# release regardless of its tag string, so as long as this script's vX.Y.Z
-# release is newer than the rolling "latest" internal one, admins get a
-# correct "update available" notice instead of nothing (a release literally
-# tagged "latest" parses as version 0 and never triggers the check).
+# file) to GitHub Releases. webapp.py compares SERVER_VERSION with the
+# tag_name of the newest release and shows admins an "update available"
+# notice.
 #
 # Run this ONLY when actually cutting a public release (not after every test
 # build) - after bumping VERSION + SERVER_VERSION (webapp.py) + AppVersion
 # (HAMCTRL-installer.iss) together and rebuilding the installer.
 #
-# Usage: powershell -ExecutionPolicy Bypass -File publish_versioned_release.ps1
+# Usage: powershell -ExecutionPolicy Bypass -File tools\publish_versioned_release.ps1
 
 $Repo = "SQ3MZM/HAMCTRL"
-$VersionFile = Join-Path $PSScriptRoot "VERSION"
-$Installer = Join-Path $PSScriptRoot "Output\HAMCTRL-Setup.exe"
+$Root = Split-Path $PSScriptRoot -Parent
+$VersionFile = Join-Path $Root "VERSION"
+$Installer = Join-Path $Root "Output\HAMCTRL-Setup.exe"
 
 $Gh = "C:\Program Files\GitHub CLI\gh.exe"
 if (-not (Test-Path $Gh)) { $Gh = "gh" }

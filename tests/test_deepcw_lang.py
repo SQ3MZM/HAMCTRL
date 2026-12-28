@@ -1,9 +1,10 @@
 # -*- coding: utf-8 -*-
 """Test suite for the CW decoder's language layer (deepcw_lang.py).
 
-Run as a script (not pytest): python test_deepcw_lang.py
-Windows: PYTHONIOENCODING=utf-8 python test_deepcw_lang.py (for Polish characters in the console).
+Run as a script (not pytest): python tests/test_deepcw_lang.py
+Windows: PYTHONIOENCODING=utf-8 python tests/test_deepcw_lang.py (for Polish characters in the console).
 """
+import _root
 import deepcw_lang as L
 
 passed = 0
@@ -62,7 +63,7 @@ check("without known_calls the token is left unchanged (we don't guess)",
 check("5NNTU -> 5NN TU (report glued to a word)", L.correct("5NNTU") == "5NN TU")
 
 print("\n=== _segment(): PARTIAL coverage (real-world report) ===")
-# Reported case: 'TNX FER QSO 73' got glued into one string with a garbage
+# Case: 'TNX FER QSO 73' got glued into one string with a garbage
 # tail 'TFE' stuck on (end of transmission / noise). Previously, WHOLE
 # matching required full coverage -> the whole string stayed unreadable
 # without spaces.
@@ -77,7 +78,7 @@ check("GM5NN44TU -> GM 5NN 44 TU (44 recognized, not treated as an 'island')",
       L.correct("GM5NN44TU") == "GM 5NN 44 TU")
 
 print("\n=== _reglue_split_call: a callsign broken up by false gaps ===")
-# Reported case: 'CQ CQ DE HB9TWX PSE K' had the decoder split the callsign
+# Case: 'CQ CQ DE HB9TWX PSE K' had the decoder split the callsign
 # into individual letters ('H B 9 T WX'). Without known_calls we only glue
 # it partially based on shape (we don't guess that WX is the tail of the
 # callsign rather than a real word); with known_calls (the callsign seen

@@ -103,6 +103,7 @@ class AudioStream:
         # zero power/ALC, nothing goes out on the air). Set by webapp for
         # the duration of an FT8/FT4 transmission.
         self.bulk_tx = False
+        self.bulk_level = None      # callable: digital TX level now, instead of cfg["txVolume"]
         # SSB mic AGC state (see _apply_agc_ssb) - reset per TX session in start_tx.
         self._agc_gain = 1.0
         # "How do I sound" (2026-11-14): the voice audio of the CURRENT
@@ -329,8 +330,7 @@ class AudioStream:
                 if not self.rx_active:
                     continue
                 print(f"[audio] RX IO: {e}")
-                # SELF-HEAL — reported alongside the same simulated
-                # power-loss test that broke CI-V recovery: once the
+                # SELF-HEAL: once the
                 # radio's USB audio codec drops, this loop kept calling
                 # .read() on the now-dead PyAudio stream forever, printing
                 # the same error every iteration with no actual recovery
@@ -493,10 +493,7 @@ class AudioStream:
     # behaves differently across the many different browsers an operator
     # might be using) - runs entirely server-side regardless of the client.
     _AGC_TARGET_RMS  = 13000.0  # ~-8 dBFS target (int16 full scale 32767) - raised
-                                 # 2026-09-04 9000->11500->13000 after live reports
-                                 # (first: too weak with a normal mic even on AGC;
-                                 # second: barely any pumping heard at 11500, asked
-                                 # for still more loudness) - a further modest step,
+                                 # from 9000 and 11500, which were too quiet with a normal mic - a modest step,
                                  # not a jump to the limit, since this still hasn't
                                  # been checked against a real ALC meter/second RX.
     _AGC_NOISE_FLOOR = 150.0    # below this RMS treat as silence/noise - hold gain, don't boost it up
@@ -591,11 +588,14 @@ class AudioStream:
                     # deliberately quiet base tone (amplitude=0.12, see
                     # ft8_encoder.py) at only 0.12x1.0 = 12% of full scale:
                     # too weak to reach the radio's ALC threshold at all.
-                    # Reported live: ALC pinned at 0%, PO/PWR reading capped
+                    # Symptom: ALC pinned at 0%, PO/PWR reading capped
                     # around 30% even with RF POWER set to 100% on the radio —
                     # not a meter bug, just under-driven audio.
                     _vol_default = 4.0 if self.bulk_tx else 1.0
-                    vol_scale = min(float(self.cfg.get(_vol_key, _vol_default)), 8.0)
+                    vol_scale = self.cfg.get(_vol_key, _vol_default)
+                    if self.bulk_tx and self.bulk_level:
+                        vol_scale = self.bulk_level()
+                    vol_scale = min(float(vol_scale), 8.0)
                     if vol_scale != 1.0:
                         arr = np.frombuffer(pcm, dtype=np.int16).astype(np.float32)
                         arr = np.clip(arr * vol_scale, -32768, 32767).astype(np.int16)
@@ -945,3 +945,7 @@ def extract_opus_frames(webm_buf: bytes):
         last_consumed = pos
 
     return frames, last_consumed
+
+
+
+

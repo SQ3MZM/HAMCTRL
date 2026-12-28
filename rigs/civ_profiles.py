@@ -133,7 +133,7 @@ _FUNC_LABELS = {
 
 # ── Advanced ("admin-only") radio settings — IC-7300 ────────────────────────
 # Deeper CI-V commands beyond the generic Set Level (0x14)/Set Func (0x16)
-# tables above - decided 2026-10-15 (user request) to gate these behind the
+# tables above - decided 2026-10-15 to gate these behind the
 # admin role (webapp.py checks this on every endpoint that reads/writes one
 # of these, not per-rig-whitelist like the generic levels/funcs above):
 # modulation input source/level, AGC behavior, VOX fine-tuning, noise
@@ -166,16 +166,14 @@ _IC7300_ADV = {
     # commands which start at 00. "wire_base" shifts the UI's 0-based
     # dropdown index onto the radio's actual 1-based wire value - see
     # civ.py's _decode_adv/_encode_adv.
-    # "feature": "agc" (2026-10-18, live request: "userzy nie widza agc...
-    # trzeba dac to gdzies w konfiguracji") - opts this ONE entry out of the
+    # "feature": "agc" (2026-10-18) - opts this ONE entry out of the
     # blanket "settings"-only gate every other adv entry still uses. Gated
     # instead by the per-rig FEATURES whitelist (rigs/features.py's "agc"
     # entry, KONFIGURACJA -> FUNKCJE RADIA) - ONE switch turns it on for
     # every regular operator at once (no per-user granularity needed for a
     # small station - see webapp.py's /api/rig/adv handlers, which check
     # _feature_allowed("agc", role) for this key instead of _has_perm(...,
-    # "settings")). An earlier per-user "perm" field approach was tried and
-    # reverted the same day per user preference for the simpler whitelist.
+    # "settings")). An earlier per-user "perm" field approach was replaced by this simpler whitelist.
     "AGC_MODE":     {"cmd": [0x16, 0x12],             "kind": "enum", "n": 3, "wire_base": 1,
                       "feature": "agc",
                       "labels": ["FAST", "MID", "SLOW"]},
@@ -200,8 +198,7 @@ _IC7300_ADV = {
     # (not guessed) address for this exact radio/firmware.
     #
     # Also REMOVED same day: TX_BASS_SSB/TX_TREBLE_SSB (1A 05 00 12/13),
-    # TBW_ACTIVE (16 58), TBW_WIDE/MID/NAR (1A 05 00 14/15/16) - added during
-    # a "czy HiFiSSB jest wykonalne programowo" investigation, sourced from
+    # TBW_ACTIVE (16 58), TBW_WIDE/MID/NAR (1A 05 00 14/15/16) - added for wideband SSB, sourced from
     # the IC-7300MK2 CI-V Reference Guide on the (wrong, in hindsight)
     # reasoning that since TBW/Tone Control predate MK2 as FRONT-PANEL
     # features, their CI-V REMOTE exposure must predate MK2 too. Live-tested
@@ -467,3 +464,6 @@ def get_civ_profile(model_id: str) -> dict:
     # fallback HF+6m+4m) zamiast pustej listy, ktora ukrylaby wszystkie pasma
     profile.setdefault("bands", dict(_BANDS_HF_6M_4M))
     return profile
+
+
+

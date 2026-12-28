@@ -1,8 +1,9 @@
 """Every message the server can show to a user must have an English version
 in public/js/srvmsg.js (the server itself always speaks Polish).
 
-Run: PYTHONIOENCODING=utf-8 python test_server_messages.py   (needs node)
+Run: PYTHONIOENCODING=utf-8 python tests/test_server_messages.py   (needs node)
 """
+import _root
 import ast, json, pathlib, re, subprocess, sys
 
 KEYS = ("msg", "message", "error", "warning", "reason", "text")
@@ -32,6 +33,8 @@ def collect(path):
                 and isinstance(n.value.elts[0], ast.Constant) and n.value.elts[0].value in (False, None):
             add(n, n.value.elts[1])
         elif isinstance(n, ast.Assign) and any(getattr(t, "id", "") == "msg_err" for t in n.targets): add(n, n.value)
+        elif isinstance(n, ast.Return) and path == "digi.py" and isinstance(n.value, ast.Constant): add(n, n.value)
+        elif isinstance(n, ast.Call) and getattr(n.func, "id", "") == "fail": add(n, n.args[0])
         elif isinstance(n, ast.Raise) and isinstance(n.exc, ast.Call) and n.exc.args: add(n, n.exc.args[0])
         elif isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute):
             if n.func.attr == "_drop_ptt": add(n, n.args[0])
@@ -42,7 +45,7 @@ def collect(path):
 
 def wanted():
     want = {}
-    for f in ("webapp.py", "dxcluster.py", "auto_backup.py"):
+    for f in ("webapp.py", "dxcluster.py", "auto_backup.py", "contest.py", "digi.py"):
         for s, line in collect(f).items():
             if s not in SKIP: want.setdefault(s, f"{f}:{line}")
     return want

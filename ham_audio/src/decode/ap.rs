@@ -1,11 +1,11 @@
 /// AP (a priori) decoding — retries a failed BP decode with the callsign
 /// field(s) biased toward a KNOWN hypothesis (e.g. "this message is
 /// probably addressed to MY callsign"), recovering weak replies a blind
-/// decode would miss. Port of the bias-LLR technique from the (dead,
-/// unwired) Python prototype ap_decode.py, which already validated it
+/// decode would miss. Port of the bias-LLR technique from the earlier
+/// Python prototype ap_decode.py (removed), which validated it
 /// against the old pure-Python decode primitives.
 ///
-/// v1 scope: no report-value enumeration, unlike ap_decode.py (which
+/// v1 scope: no report-value enumeration, unlike the prototype (which
 /// loops over candidate report values because it needs a full reference
 /// codeword up front). Here, only the callsign field bits implied by the
 /// hypothesis are biased — the report field, i3, and CRC stay governed by
@@ -60,7 +60,7 @@ pub struct ApHypothesis {
 
 // More iterations than the normal 30 (ldpc.rs/mod.rs) — the biased LLR
 // starts further from convergence on the still-unbiased portion of the
-// message, needs more room. Ported from ap_decode.py's max_iters.
+// message, needs more room. Same value as in the prototype.
 const AP_MAX_ITERS: usize = 60;
 
 /// Bit tresci komunikatu -> bit w slowie kodowym. FT4 nadaje komunikat
@@ -164,18 +164,55 @@ pub fn build_full_hypotheses(hints: &ApHints) -> FullHypotheses {
         tails.push((false, g15));
         tails.push((true, g15));
     }
-    for (rflag, g15) in tails {
-        let mut bits77 = [0u8; 77];
-        for i in 0..28 { bits77[i] = ((c1 >> (27 - i)) & 1) as u8; }
-        for i in 0..28 { bits77[29 + i] = ((c2 >> (27 - i)) & 1) as u8; }
-        bits77[58] = rflag as u8;
-        for i in 0..15 { bits77[59 + i] = ((g15 >> (14 - i)) & 1) as u8; }
-        bits77[76] = 1; // i3 = 1
-        let mut scr = bits77;
-        for i in 0..77 { scr[i] ^= super::FT4_RVEC[i]; }
-        cw.push([encode77(&bits77), encode77(&scr)]);
+    for (rflag, g15) in tails { cw.push(codewords(c1, c2, rflag, g15)); }
+    FullHypotheses { cw }
+}
+
+/// What a station heard a moment ago ("TO DE TAIL") may be sending now: the
+/// same call again, or any later message of that contact. One codeword only
+/// when it was calling CQ.
+pub fn build_heard_hypotheses(to: &str, de: &str, tail: &str) -> FullHypotheses {
+    let mut cw = Vec::new();
+    let Some(c2) = pack_c28(de) else { return FullHypotheses { cw } };
+    let grid = grid_g15(tail);
+    if to == "CQ" {
+        if let Some(g) = grid { cw.push(codewords(2, c2, false, g)); }
+    } else if let Some(c1) = pack_c28(to) {
+        if let Some(g) = grid { cw.push(codewords(c1, c2, false, g)); }
+        for g in [32402, 32373, 32404] { cw.push(codewords(c1, c2, false, g)); }
+        for rep in -24i32..=15 {
+            for rflag in [false, true] { cw.push(codewords(c1, c2, rflag, (32400 + 35 + rep) as u32)); }
+        }
     }
     FullHypotheses { cw }
+}
+
+#[cfg(test)]
+pub fn heard_codewords(to: &str, de: &str, tail: &str) -> Vec<[[u8; 174]; 2]> { build_heard_hypotheses(to, de, tail).cw }
+
+impl FullHypotheses {
+    pub fn len(&self) -> usize { self.cw.len() }
+}
+
+/// 4-znakowy lokator -> pole g15.
+fn grid_g15(s: &str) -> Option<u32> {
+    let b = s.as_bytes();
+    if b.len() != 4 || !b[..2].iter().all(|c| (b'A'..=b'R').contains(c)) || !b[2..].iter().all(|c| c.is_ascii_digit()) { return None; }
+    let v = |i: usize, z: u8| (b[i] - z) as u32;
+    Some(((v(0, b'A') * 18 + v(1, b'A')) * 10 + v(2, b'0')) * 10 + v(3, b'0'))
+}
+
+/// Slowo kodowe standardowego komunikatu (i3=1): [FT8, FT4 (scrambling)].
+fn codewords(c1: u32, c2: u32, rflag: bool, g15: u32) -> [[u8; 174]; 2] {
+    let mut bits77 = [0u8; 77];
+    for i in 0..28 { bits77[i] = ((c1 >> (27 - i)) & 1) as u8; }
+    for i in 0..28 { bits77[29 + i] = ((c2 >> (27 - i)) & 1) as u8; }
+    bits77[58] = rflag as u8;
+    for i in 0..15 { bits77[59 + i] = ((g15 >> (14 - i)) & 1) as u8; }
+    bits77[76] = 1; // i3 = 1
+    let mut scr = bits77;
+    for i in 0..77 { scr[i] ^= super::FT4_RVEC[i]; }
+    [encode77(&bits77), encode77(&scr)]
 }
 
 fn encode77(bits77: &[u8; 77]) -> [u8; 174] {
@@ -307,6 +344,20 @@ mod tests {
         // that case in the real pipeline - not tested here, this only
         // covers try_ap's own contract).
         assert_ne!(recovered, Some(good_cw));
+    }
+
+    #[test]
+    fn heard_hypotheses_are_the_expected_messages() {
+        let text = |h: &FullHypotheses| -> Vec<String> {
+            h.cw.iter().map(|c| super::super::unpack::unpack77(&c[0][..77]).unwrap().message).collect()
+        };
+        assert_eq!(text(&build_heard_hypotheses("CQ", "K1ABC", "FN42")), ["CQ K1ABC FN42"]);
+        let m = text(&build_heard_hypotheses("K1ABC", "W9XYZ", "EN37"));
+        for x in ["K1ABC W9XYZ EN37", "K1ABC W9XYZ RR73", "K1ABC W9XYZ 73", "K1ABC W9XYZ -10", "K1ABC W9XYZ R+05"] {
+            assert!(m.iter().any(|y| y == x), "{x}: {m:?}");
+        }
+        assert!(text(&build_heard_hypotheses("<...>", "K1ABC", "")).is_empty());
+        assert!(text(&build_heard_hypotheses("CQ", "K1ABC", "")).is_empty());
     }
 
     #[test]

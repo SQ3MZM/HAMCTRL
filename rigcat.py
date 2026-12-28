@@ -834,6 +834,7 @@ class RigCAT:
                     alc = await self._level("ALC")
                     if alc is not None:
                         pct = max(0.0, min(100.0, alc * 100.0 if alc <= 1.0 else alc))
+                        self.alc, self.alc_n = pct, getattr(self, "alc_n", 0) + 1
                         self._pend("txmeter_ALC", {"type": "txmeter", "meter": "ALC",
                                                    "raw": alc, "value": round(pct, 1), "pct": pct / 100})
                     pwr = await self._level("RFPOWER_METER")

@@ -5,8 +5,7 @@
 *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
 
 :root {
-  /* ── Paleta "SDR Studio Pro" (przejete z forka 2026-10-16, na zadanie
-     uzytkownika "chce uzyskac tamten wyglad z nasza uzytecznoscia") —
+  /* ── Paleta "SDR Studio Pro" —
      gleboki granat/slate, elektryczny cyjan/blekit jako glowny akcent
      (VFO, aktywne stany), bursztyn dla pasm/ostrzezen, rose-red dla
      TX/PTT. Zastepuje poprzednia "natural sage" (oliwkowo-zielona). Nazwy
@@ -33,7 +32,7 @@
      pozwala inline-stylom i regulkom nizej budowac rgba(var(--green-rgb),
      ALPHA) zamiast wpisywac na sztywno wartosci liczbowe. Dodane
      2026-10-15: masowe podmienianie literalow na te zmienne to byl
-     wlasciwy fix na "kolory... malo widoczne" w jasnym motywie — bez
+     wlasciwy fix na slabo widoczne kolory w jasnym motywie — bez
      tego dziesiatki tel/obwodek odznak w ogole nie reagowaly na motyw. */
   --green-rgb:  56,189,248;
   --green2-rgb: 2,132,199;
@@ -46,9 +45,7 @@
   /* Pola tekstowe/liczbowe (RIT Hz, edycja makr CW, numery portow COM itp.)
      uzywaly "var(--input-bg,#0a0a0a)" wszedzie - --input-bg nigdy nie byl
      jawnie zdefiniowany, wiec kazde z tych pol ZAWSZE dostawalo ten sam
-     twardy fallback #0a0a0a bez wzgledu na motyw (live report 2026-10-16:
-     "caly blok frq jest na ciemno" - pole RIT Hz tuz przy VFO to jeden z
-     tych inputow). */
+     twardy fallback #0a0a0a bez wzgledu na motyw. */
   --input-bg: #0a101d;
   /* --fg: uzywany w kilku inline-stylach (COM Bridge, PROFIL audio TEST,
      itp.) - domyslnie = --text, chyba ze konkretny motyw (np.
@@ -110,7 +107,7 @@ body::after {
 }
 
 /* ── TOPBAR ── */
-/* "Opcja 2" (2026-10-16, user decision): .topbar zyje TERAZ wewnatrz
+/* .topbar zyje TERAZ wewnatrz
    #app-scale (skaluje sie razem z reszta UI) i ma STALA wysokosc 52px,
    bez position:sticky (i tak nie dzialal poprawnie na potomku
    transform:scale — patrz historia tego pliku w git log). Dzieki stalej
@@ -282,8 +279,7 @@ input[type="range"].rf-range::-webkit-slider-thumb {
    .tile-right (patrz index.html) zajmujacym cala wysokosc kolumny 4.
    Wysokosc liczona z --radio-grid-h (ustawianej w JS, updateScale() w
    index.html) zamiast sztywnego "calc(1080px - 52px)", zeby dokladnie
-   wypelnic dostepna wysokosc okna bez przewijania strony ("opcja 2",
-   2026-10-16). */
+   wypelnic dostepna wysokosc okna bez przewijania strony. */
 .tile-grid {
   display: grid;
   width: 100%;
@@ -319,8 +315,7 @@ input[type="range"].rf-range::-webkit-slider-thumb {
   /* FIX: byl hardcoded rgba(19,28,49,0.7) - to akurat ciemny granat
      (#131c31 = dzisiejsze --panel2 w trybie ciemnym), wiec w nocy wygladalo
      ok, ale w jasnym motywie zostawalo tym samym ciemnym paskiem na bialym
-     tle .box. Zgloszone na zywo: "w trybie nocnym jest zgodne z kolorami
-     tryb dzienny juz nie" (okno LOG QSO / przyciski ADIF). */
+     tle .box. Dotyczy m.in. okna LOG QSO i przyciskow ADIF. */
   padding: 8px 14px; background: var(--panel2); border-bottom: 1px solid var(--border);
   font-family: var(--ui); font-size: 12px; font-weight: 700; letter-spacing: 1.5px; color: var(--dim);
   text-transform: uppercase; display: flex; align-items: center; justify-content: space-between;
@@ -574,9 +569,9 @@ input[type="range"].rf-range::-webkit-slider-thumb {
  * powyzej. Pola tekstowe (CALL/RST/GRID) i tak nigdy nie byly blokowane —
  * ogolna reguła gasi tylko input[type=number/range] i select. 2026-08-15. */
 .radio-readonly #quick-log-bar button {
-  opacity: 1;
-  pointer-events: auto;
-  filter: none;
+  opacity: 1 !important;
+  pointer-events: auto !important;
+  filter: none !important;
 }
 /* Wyraznie oznaczmy panel OPERATORZY zeby user wiedzial gdzie kliknac PRZEJMIJ */
 .radio-readonly #op-list {
@@ -642,9 +637,8 @@ html[data-theme="amber-classic"] {
   --text:   #ffdba0;
 }
 
-/* ── Jasny motyw (dzien/noc, approved 2026-10-15) ─────────────────────────
-   Live report: "na tym co jest slabo widac" (niektore teksty/panele slabo
-   widoczne) - niektorzy userzy wola jasne tlo. Zachowujemy TA SAMA
+/* ── Jasny motyw (dzien/noc) ─────────────────────────
+   Jasne tlo jako druga opcja wygladu. Zachowujemy TA SAMA
    tozsamosc kolorystyczna ("natural sage": szalwiowa zielen / bursztyn /
    czerwien) dla motywu DOMYSLNEGO - zmieniaja sie neutralne kolory tla/
    tekstu (--bg, --panel*, --text, --dim, --border*) ORAZ akcenty (--green/
@@ -655,8 +649,7 @@ html[data-theme="amber-classic"] {
    PRZELACZANE przez toggle w theme.js, atrybut data-mode (NIE data-theme!)
    - localStorage 'ham_theme', jak PL/EN w i18n.js - domyslnie ciemny
    (obecny wyglad, bez zmian dla kogos kto nic nie kliknie).
-   FIX KRYTYCZNY (2026-10-15, live report "przestaly dzialac kolory
-   bursztyn/crt"): ten blok pierwotnie uzywal TEGO SAMEGO atrybutu
+   FIX KRYTYCZNY: ten blok pierwotnie uzywal TEGO SAMEGO atrybutu
    data-theme co blok "Motywy kolorow" nad tym komentarzem (blue/mono/
    amber-classic, wybierane w PROFIL -> UI.setTheme, zapisywane w
    localStorage per-user jako "theme_<uid>") - obie funkcje (jasny/ciemny
@@ -740,8 +733,7 @@ html[data-theme="amber-classic"] {
 /* Neon text-shadow glows (big blur radii, designed for a dark background -
    the VFO digits, S-meter reading, logo accent) read as thick/blurry
    rather than crisp on a LIGHT panel instead of adding a "CRT glow" effect
-   - live report 2026-10-16: "czcionka nadal malo czytelna kolorystycznie"
-   (after the --dim contrast fix above, this was the other half of it).
+   (the other half of the readability fix, next to the --dim contrast above).
    Turned off in light mode; dark mode keeps every glow exactly as-is. */
 :root[data-mode="light"] .freq-big,
 :root[data-mode="light"] .freq-big:hover,
@@ -842,9 +834,7 @@ html[data-theme="amber-classic"] {
   color: var(--green);
   box-shadow: inset 0 0 6px rgba(var(--green-rgb),0.25);
 }
-/* SPAN jako rozwijane menu zamiast przycisku-cyklu - zgloszone na zywo:
-   "span na waterfallu nie przelacza sie normalnie" (klikanie przez 7
-   wartosci kazdorazowo bylo niewygodne - teraz wybor od razu). */
+/* SPAN jako rozwijane menu zamiast przycisku-cyklu (klikanie przez 7 wartosci bylo niewygodne - teraz wybor od razu). */
 .wf-softkey-select {
   background: var(--panel3);
   border: 1px solid var(--border2);
@@ -988,16 +978,16 @@ html[data-theme="amber-classic"] {
 }
 .log-th:last-child { border-right: none; }
 .log-th:hover { color: var(--green); }
-#log-table tbody tr {
+#log-table tbody tr, .log-ct-body tr {
   border-bottom: 1px solid var(--border);
   transition: background 0.1s;
 }
-#log-table tbody tr:hover { background: var(--panel2); }
-#log-table tbody td {
+#log-table tbody tr:hover, .log-ct-body tr:hover { background: var(--panel2); }
+#log-table tbody td, .log-ct-body td {
   padding: 6px 10px; font-family: var(--mono); font-size: 11px;
   color: var(--text); border-right: 1px solid var(--border); white-space: nowrap;
 }
-#log-table tbody td:last-child { border-right: none; }
+#log-table tbody td:last-child, .log-ct-body td:last-child { border-right: none; }
 .log-call { color: var(--green); font-weight: bold; }
 .log-mode-cw  { color: var(--amber); }
 .log-mode-ft8 { color: #7ec8e3; }
@@ -1194,9 +1184,7 @@ body.page-radio-active, html.page-radio-active { overflow: hidden; scrollbar-gut
    obvious). */
 /* min-width matches .vfo-digit's own min-width — locks each column to a
    fixed, non-overlapping slot in the row, so an arrow is always centered
-   over its OWN digit and never visually bleeds toward a neighbor
-   (reported live: clicking the arrow shown over one digit changed a
-   DIFFERENT, adjacent one instead). letter-spacing:-1px is set on the
+   over its OWN digit and never visually bleeds toward a neighbor. letter-spacing:-1px is set on the
    #vfo-digits row itself (inline style) for the bare digit characters —
    reset to normal here so it doesn't also compress/shift the arrow
    glyphs relative to their column. */
@@ -1254,8 +1242,7 @@ body.page-radio-active, html.page-radio-active { overflow: hidden; scrollbar-gut
 }
 
 .wsjtx-topbar {
-  /* FIX (2026-10-17, live report: chce wiekszy wodospad, "wyciagnac okna
-     band i rx wyzej") - caly pasek nad wodospadem (ten blok + cycle-bar +
+  /* FIX - caly pasek nad wodospadem (ten blok + cycle-bar +
      scope-toolbar ponizej) scisniety, zeby zwolnic wysokosc dla wodospadu
      i okien dekodowan pod nim. */
   display: flex; flex-direction: column; gap: 5px;
@@ -1327,8 +1314,7 @@ html[data-mode="light"] .wsjtx-freq { color: #0284c7; background: #ffffff; borde
 .wj-topbar-check.hound-box input { accent-color: #f97316; }
 
 .wj-period-switch {
-  /* flex-shrink:0 (2026-10-20, live request: "jak [status pill] sie pojawi
-     przycina 1st/2nd") - #wj-tx-wait-status sharing this row starts at
+  /* flex-shrink:0 - #wj-tx-wait-status sharing this row starts at
      display:none and only appears during TX wait/transmit; the row is
      flex-wrap:nowrap, so without this, the newly-visible pill's width
      squeezed the OTHER items (this one included) to make room instead of
@@ -1424,8 +1410,7 @@ html[data-mode="light"] .cycle-bar-header { color: #475569; }
   font-family: var(--mono); font-size: 11px; color: var(--wj-text-dim);
 }
 .wsjtx-scope-canvas {
-  /* Halved (2026-10-20, live request: "ramka w ktorej sie znajduje wybor
-     jest za duza") - this is the clickable waterfall used to pick the TX
+  /* Halved to leave more room for the decodes - this is the clickable waterfall used to pick the TX
      audio frequency; the backing bitmap resolution tracks this CSS height
      dynamically (see wsjtx_scope.js's resize handler), so no JS change
      needed alongside this. */
@@ -1538,8 +1523,7 @@ html[data-mode="light"] .wj-h-split-grip { background: rgba(0,0,0,0.3); }
 }
 
 .wsjtx-decode-header {
-  /* FIX (2026-10-17, live report: "band i rx maja za duza czcionke nie
-     miesci sie pelen opis dekodow"): kolumny i font przejete 1:1 z forka
+  /* FIX: kolumny i font przejete 1:1 z forka
      byly za duze na realna tresc (dluzsze prawdziwe znaki/lokatory/raporty
      niz testowe skroty) - zmniejszone kolumny Grid/Country/czas/dB/DT/Freq,
      zwezony gap i font, zeby oddac wiecej miejsca kolumnie Message (1fr). */
@@ -1583,8 +1567,7 @@ html[data-mode="light"] .wj-decode-row:hover { background: rgba(2,132,199,0.08);
 .wj-decode-row.wj-worked  { color: var(--wj-text-dimmer); text-decoration: line-through; opacity: 0.6; } /* juz w logu */
 .wj-decode-row.wj-own-tx  { color: #fef08a; background: rgba(245,158,11,0.16) !important; font-weight: 700; border-left: 3px solid #f59e0b; }  /* nasz TX */
 /* Tryb jasny: kolory wierszy powyzej (pastelowe, dobrane pod ciemne tlo)
-   zlewaly sie z jasnym tlem - zgloszenie 2026-11-02 (zrzut ft8.bmp: nasze
-   TX, 73/RR73 i CQ prawie niewidoczne). Te same barwy, ciemniejsze odcienie.
+   zlewaly sie z jasnym tlem (nasze TX, 73/RR73 i CQ byly prawie niewidoczne). Te same barwy, ciemniejsze odcienie.
    !important przy TX - tlo i znacznik "TX" sa ustawiane inline w wsjtx.js. */
 html[data-mode="light"] .wj-decode-row.wj-cq     { color: #0369a1; }
 html[data-mode="light"] .wj-decode-row.wj-mycall { color: #991b1b; background: rgba(239,68,68,0.14) !important; border-left-color: #dc2626; }
@@ -1730,8 +1713,7 @@ html[data-mode="light"] [data-i18n="wj_addlog_btn"] { color: #15803d !important;
   background: rgba(34, 197, 94, 0.08);
 }
 
-/* TX panel - FIX (2026-10-17, live report: "makra nie sa w stanie pokazac
-   pelnego wypelnienia czcionka"): fork's own 13px/380px combo still wasn't
+/* TX panel - FIX: fork's own 13px/380px combo still wasn't
    enough for REALNA wypelniona tresc makra (dlugi prawdziwy znak + lokator
    + raport, np. "DL1ABC SQ3MZM R-15" - dluzsze niz skrocone dane testowe) -
    zmniejszony font i padding daja wiecej znakow na linie. */
@@ -1761,10 +1743,10 @@ html[data-mode="light"] [data-i18n="wj_addlog_btn"] { color: #15803d !important;
 }
 
 /* Pola DX i SNR */
-/* Font shrunk 15.5px -> 12px (2026-10-21, live request: the DX field's
+/* Font shrunk 15.5px -> 12px (2026-10-21: the DX field's
    placeholder "-- KLIKNIJ WIERSZ LUB WPISZ --" didn't fit the field at the
    old size) - kept identical between DX and Grid on purpose, so the two
-   fields still look consistent with each other, per the same request. */
+   fields still look consistent with each other. */
 #wj-dx-call { font-size: 12px !important; font-weight: 800 !important; color: var(--green) !important; padding: 7px 10px !important; }
 #wj-dx-grid { width: 68px !important; font-size: 12px !important; font-weight: 800 !important; color: var(--green) !important; padding: 7px 8px !important; text-align: center; }
 #wj-dx-snr  { font-size: 15px !important; font-weight: 800 !important; color: #22c55e !important; }
@@ -1853,3 +1835,75 @@ html[data-mode="light"] [data-i18n="wj_addlog_btn"] { color: #15803d !important;
   border-color: var(--amber) !important;
   color: var(--amber) !important;
 }
+
+/* ── Contest windows (contest.js), RTTY/PSK tab (digi.js) ── */
+.ct-overlay { position: fixed; inset: 0; background: rgba(0,0,0,0.7); z-index: 1200; display: flex; align-items: center; justify-content: center; }
+.ct-box { background: var(--panel); border: 1px solid var(--border2); border-radius: 6px; padding: 18px 20px; max-width: 94vw; max-height: 92vh; overflow-y: auto; font-family: var(--mono); font-size: 12px; color: var(--text); }
+.ct-title { display: flex; justify-content: space-between; align-items: center; color: var(--green); letter-spacing: 1px; font-size: 13px; margin-bottom: 8px; }
+.ct-h { color: var(--dim); font-size: 10px; letter-spacing: 2px; border-bottom: 1px solid var(--border); padding-bottom: 4px; margin: 12px 0 8px; }
+.ct-row { display: flex; gap: 8px; align-items: center; margin-top: 12px; }
+.ct-h + .ct-row { margin: 0 0 6px; }
+.ct-list { overflow-y: auto; max-height: 170px; border: 1px solid var(--border); border-radius: 4px; }
+.ct-item { display: flex; gap: 10px; align-items: center; padding: 5px 10px; cursor: pointer; border-bottom: 1px solid var(--border); }
+.ct-item span { flex: 1; } .ct-item i, .ct-dim { font-style: normal; color: var(--dim); font-size: 10px; }
+.ct-dim { padding: 6px 2px; } .ct-dim a { color: var(--green); }
+.ct-item:hover { background: var(--panel2); } .ct-item.on { background: rgba(var(--green-rgb),0.15); color: var(--green); }
+.ct-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; } .ct-grid.g4 { grid-template-columns: repeat(4, 1fr); margin-bottom: 8px; }
+.ct-grid label { display: flex; flex-direction: column; gap: 3px; color: var(--dim); font-size: 10px; min-width: 0; } .ct-grid .w { grid-column: 1 / -1; }
+.ct-cs { display: flex; flex-wrap: wrap; gap: 6px 14px; } .ct-c { display: flex; gap: 5px; align-items: center; cursor: pointer; }
+.ct-c input { accent-color: var(--green); }
+.ct-box input:not([type="checkbox"]), .ct-box select, .ct-box textarea, #page-digi input, #page-digi select {
+  font-family: var(--mono); font-size: 12px; color: var(--text); background: var(--input-bg); border: 1px solid var(--border2); border-radius: 4px; padding: 5px 8px; min-width: 0; width: 100%; box-sizing: border-box; }
+.ct-row select, .dg-bar select { width: auto !important; } .ct-box textarea { height: 76px; resize: vertical; font-size: 14px; }
+.ct-box select + select, .ct-box select + input { margin-top: 3px; } .ct-box .up, #page-digi .up { text-transform: uppercase; }
+.ct-box button:not(.ct-x), #page-digi button { font-family: var(--mono); font-size: 11px; color: var(--text); background: var(--panel2); border: 1px solid var(--border2); border-radius: 4px; padding: 5px 10px; cursor: pointer; white-space: nowrap; }
+.ct-box button:not(.ct-x):hover, #page-digi button:hover { border-color: var(--green); }
+.ct-box button.go, #page-digi button.go { color: var(--green); border-color: var(--green); font-weight: 700; background: rgba(var(--green-rgb),0.12); }
+.ct-box button:disabled { opacity: .4; cursor: default; }
+.ct-x { background: none; border: none; color: var(--dim); font-size: 18px; cursor: pointer; }
+
+#page-digi { padding: 0; }
+#wj-mode-switch .wj-mode-btn { padding: 4px 9px; } .dg-ind { min-width: 44px; }
+#page-digi #dg-mode .wj-mode-btn { padding: 4px 9px; border: none; border-radius: 0; background: transparent; font-size: 12px; font-weight: 800; color: var(--wj-text-dim); }
+#page-digi.active { display: grid; grid-template-columns: minmax(0,1fr) 290px; height: var(--wsjtx-h, 1028px); overflow: hidden; font-family: var(--mono); font-size: 12px; }
+.dg-l { display: flex; flex-direction: column; min-height: 0; min-width: 0; border-right: 1px solid var(--border); }
+.dg-bar { display: flex; gap: 7px; align-items: center; padding: 7px 12px; background: var(--panel2); border-bottom: 1px solid var(--border); white-space: nowrap; }
+.dg-bar select { flex: none; } .dg-bar .sp { flex: 1; } .dg-bar > span { display: inline-flex; gap: 6px; } #page-digi .on { color: var(--green); border-color: var(--green); background: rgba(var(--green-rgb),0.14); }
+#dg-status { padding: 3px 10px; border-radius: 10px; border: 1px solid var(--green); color: var(--green); }
+#page-digi #dg-status.on { background: var(--red); border-color: var(--red); color: #fff; }
+.dg-vfos { padding: 5px 12px; } .dg-vfo { cursor: pointer; color: var(--dim); } .dg-vfo b { font-size: 16px; display: inline-block; min-width: 88px; } .dg-vfo i { display: inline-block; min-width: 38px; margin-left: 5px; font-style: normal; font-size: 10px; }
+#dg-va b { color: var(--green); } #dg-vb.tx b, #dg-vb.tx i, #dg-df { color: var(--amber); } #page-digi .warn { color: var(--amber); border-color: var(--amber); }
+.dg-ind { position: relative; width: 90px; height: 12px; background: var(--meter-track); border: 1px solid var(--border2); border-radius: 3px; overflow: hidden; }
+.dg-ind i { position: absolute; left: 50%; top: 0; width: 1px; height: 100%; background: var(--dim); }
+#dg-tune { position: absolute; left: 50%; top: 0; width: 7px; margin-left: -3px; height: 100%; background: var(--dim); }
+#dg-q { height: 100%; width: 0; background: var(--green); } .dg-ind.q { width: 60px; }
+.dg-wfbox { position: relative; height: 150px; flex-shrink: 0; cursor: crosshair; background: #000; overflow: hidden; touch-action: none; user-select: none; }
+#dg-wf { width: 100%; height: 100%; display: block; }
+#dg-marks div { position: absolute; top: 0; bottom: 0; width: 1px; background: #fff; pointer-events: none; }
+#dg-marks span { position: absolute; left: 3px; top: 2px; padding: 0 4px; background: rgba(0,0,0,.65); color: #fff; font-size: 11px; }
+#dg-marks .txm { background: var(--red); } #dg-marks .txm span { top: 20px; }
+#dg-marks i { position: absolute; bottom: 2px; font-style: normal; font-size: 10px; color: #cbd5e1; pointer-events: none; }
+#dg-rx { flex: 1; min-height: 0; overflow-y: auto; padding: 10px 14px; font-size: 15px; line-height: 1.55; white-space: pre-wrap; overflow-wrap: anywhere; background: var(--panel); }
+#dg-rx div { min-height: 1.55em; } #dg-rx .tx, .dg-prev { color: var(--amber); } #dg-rx span { cursor: pointer; }
+#dg-rx .call { color: var(--green); border-bottom: 1px dotted; } #dg-rx .me { color: var(--red); font-weight: 700; } #dg-rx .cq { font-weight: 700; }
+.dg-send { display: flex; gap: 7px; padding: 8px 12px; background: var(--panel2); border-top: 1px solid var(--border); } #page-digi .dg-send input { flex: 1; font-size: 14px; width: auto; }
+#page-digi .halt { color: var(--red); border-color: var(--red); font-weight: 700; }
+#dg-macros { display: grid; grid-template-columns: repeat(8, minmax(0,1fr)); gap: 6px; padding: 8px 12px; background: var(--panel); }
+#dg-macros div { position: relative; } #page-digi .dg-m { width: 100%; padding: 8px 22px 8px 6px; overflow: hidden; text-overflow: ellipsis; } .dg-m i { color: var(--dim); font-style: normal; font-size: 9px; margin-right: 4px; }
+#page-digi .dg-e { position: absolute; right: 1px; top: 1px; bottom: 1px; padding: 0 6px; border: 0; background: none; color: var(--dim); }
+.dg-prev { padding: 8px; border-radius: 4px; background: var(--panel2); font-size: 13px; min-height: 34px; overflow-wrap: anywhere; }
+.dg-r { background: var(--panel); padding: 2px 12px 10px; display: flex; flex-direction: column; gap: 8px; overflow-y: auto; min-height: 0; } .dg-r .ct-h { margin: 10px 0 0; }
+#page-digi #dg-call { font-size: 18px; color: var(--green); } #dg-ex:empty { display: none; } .dg-nr { font-size: 18px; color: var(--amber); }
+#dg-info { min-height: 32px; font-size: 11px; line-height: 1.4; } #dg-cinfo { display: flex; flex-direction: column; gap: 3px; font-size: 11px; } #dg-cinfo a { color: var(--green); cursor: pointer; text-decoration: underline; }
+#dg-heard { line-height: 1.9; } #dg-heard div { cursor: pointer; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; } #dg-heard b { color: var(--green); font-weight: 400; } #dg-heard i { color: var(--dim); font-style: normal; font-size: 11px; }
+.ct-table { width: 100%; border-collapse: collapse; font-size: 12px; } .ct-table th { color: var(--dim); font-weight: 400; font-size: 10px; text-align: right; padding: 4px 8px; }
+.ct-table td { text-align: right; padding: 4px 8px; border-top: 1px solid var(--border); } .ct-table th:first-child, .ct-table td:first-child { text-align: left; } .ct-table .sum td { color: var(--green); }
+.ct-total { text-align: right; padding: 8px; color: var(--dim); } .ct-total b { color: var(--green); font-size: 20px; margin-left: 8px; } .ct-fold { cursor: pointer; }
+#qlog-ct { display: flex; align-items: center; gap: 5px; font-family: var(--mono); font-size: 10px; color: var(--dim); white-space: nowrap; } #qlog-ct:empty { display: none; }
+#qlog-ct input { width: 48px; font-family: var(--mono); font-size: 11px; text-transform: uppercase; padding: 2px 5px; background: var(--panel3); border: 1px solid var(--border2); border-radius: 3px; color: var(--text); } #qlog-ct b { color: var(--amber); font-size: 13px; }
+#qlog-ct input[data-auto], #dg-ex input[data-auto] { color: var(--green) !important; border-color: var(--green) !important; }
+.ct-box .need { border-color: var(--red) !important; }
+.log-ct-head { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; padding: 8px 12px; background: var(--panel2); border-bottom: 1px solid var(--border); font-family: var(--mono); }
+.log-ct-head b { font-size: 13px; color: var(--green); } .log-ct-head span { flex: 1; font-size: 11px; color: var(--dim); } .log-ct-head .save-btn { width: auto; margin: 0; font-size: 11px; padding: 4px 14px; }
+#qlog-ct-btn { font-family: var(--mono); font-size: 10px; padding: 2px 8px; background: none; border: 1px solid var(--border2); border-radius: 3px; color: var(--dim); cursor: pointer; max-width: 220px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; } #qlog-ct-btn.on { color: var(--green); border-color: var(--green); }
+.adv-empty { display: none !important; }

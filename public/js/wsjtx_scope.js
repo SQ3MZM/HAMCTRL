@@ -73,34 +73,15 @@ const DRAG_HIT_PX = 8; // radius (in logical CSS px, not device px) for detectin
 let _needsRender = false;
 let _rafStarted = false;
 
-// Palette Adjust (REF/ZERO/GAIN) — see the comment at uPaletteRef in the
-// fragment shader. Default values = a no-op relative to the base palette.
-let paletteRef  = 0.15;
-let paletteZero = 0.0;
-let paletteGain = 1.0;
-
-function setPaletteReference(v) { paletteRef  = v; _requestRender(); }
-function setPaletteZero(v)      { paletteZero = v; _requestRender(); }
-function setPaletteGain(v)      { paletteGain = v; _requestRender(); }
-
-// Waterfall palette: dark navy (silence/noise) -> blue -> cyan -> green ->
-// yellow -> white (strong signals). Most of the range (background noise)
-// stays dark and muted, only strong signals get bright. Typical
-// background/noise is SATURATED blue [1,12,144], not near-black like in
-// the previous version. Curve: black only for absolute silence, quickly
-// transitions to saturated blue (typical noise), then cyan/green/
-// yellow/white for progressively stronger signals.
+// Waterfall palette, also used by the RTTY / PSK / JTTY window. The server
+// counts the level from the noise (waterfall.py, Leveler): 0 = 4 dB under it,
+// 255 = 34 dB over it. Dark blue noise, blue and green for weak and medium
+// signals, a calm yellow for the strongest - no red or white, a few strong
+// stations at once must not dominate the picture. The stops are in dB.
 const PALETTE_STOPS = [
-  [0,   [0,   0,   10]],
-  [15,  [0,   5,   60]],
-  [40,  [1,   12,  144]],  // "typowy szum"
-  [90,  [0,   60,  190]],
-  [140, [0,   150, 210]],
-  [180, [90,  215, 150]],
-  [210, [235, 225, 65]],
-  [235, [255, 165, 40]],
-  [255, [255, 255, 255]],
-];
+  [-4, [0, 0, 0]], [0, [0, 0, 55]], [4, [0, 25, 125]], [8, [0, 100, 200]], [12, [0, 175, 185]],
+  [17, [45, 180, 85]], [23, [150, 195, 65]], [29, [210, 190, 60]], [34, [230, 200, 90]],
+].map(([db, c]) => [Math.round((db + 4) / 38 * 255), c]);
 
 function _buildPaletteRGBA() {
   const out = new Uint8Array(256 * 4);
@@ -144,9 +125,6 @@ uniform float uAspectPx;
 uniform float uAspectPxY;
 uniform float uPeriodBoundaryRow;
 uniform float uHasPeriodBoundary;
-uniform float uPaletteRef;
-uniform float uPaletteZero;
-uniform float uPaletteGain;
 
 void main() {
   float rowsFilled = min(uRowsFilled, uMaxRows);
@@ -183,19 +161,7 @@ void main() {
   float v1 = texture2D(uData, vec2(vUv.x, (texRow1 + 0.5) / uMaxRows)).r;
   float v = mix(v0, v1, frac);
 
-  // Palette Adjust (REF/ZERO/GAIN). At the default values (ref=0.15,
-  // zero=0, gain=1.0) this is a no-op — v passes through unchanged, so
-  // the baseline looks exactly like before these sliders were added.
-  // REF: shifts brightness relative to the palette's built-in reference
-  // point (0.15, where PALETTE_STOPS has "typical noise"). ZERO: clips
-  // the bottom (crushes weak signals to black). GAIN: contrast relative
-  // to the middle of the range.
-  float vAdj = v + (uPaletteRef - 0.15);
-  vAdj = max(0.0, vAdj - uPaletteZero);
-  vAdj = (vAdj - 0.5) * uPaletteGain + 0.5;
-  vAdj = clamp(vAdj, 0.0, 1.0);
-
-  vec3 color = texture2D(uPalette, vec2(vAdj, 0.5)).rgb;
+  vec3 color = texture2D(uPalette, vec2(v, 0.5)).rgb;
 
   // A thin horizontal line at the decode-period boundary (xx:00/15/30/45
   // for FT8, every 7.5s for FT4) — indicates that a NEW window starts
@@ -290,9 +256,6 @@ function _initGL() {
     uAspectPxY: gl.getUniformLocation(prog, 'uAspectPxY'),
     uPeriodBoundaryRow: gl.getUniformLocation(prog, 'uPeriodBoundaryRow'),
     uHasPeriodBoundary: gl.getUniformLocation(prog, 'uHasPeriodBoundary'),
-    uPaletteRef: gl.getUniformLocation(prog, 'uPaletteRef'),
-    uPaletteZero: gl.getUniformLocation(prog, 'uPaletteZero'),
-    uPaletteGain: gl.getUniformLocation(prog, 'uPaletteGain'),
   };
 
   dataBuf = new Uint8Array(nBins * MAX_ROWS);
@@ -310,7 +273,7 @@ function _initGL() {
   gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
   gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
   gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
-  gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 256, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, _paletteRGBA());
+  gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 256, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, _buildPaletteRGBA());
 
   return true;
 }
@@ -320,12 +283,12 @@ function _init2d() {
   ctx2d = canvas.getContext('2d');
   if (!ctx2d) return false;
   dataBuf = new Uint8Array(nBins * MAX_ROWS);
-  palette2d = _paletteRGBA();
+  palette2d = _buildPaletteRGBA();
   return true;
 }
 
 // Same image as the shader: newest row on top, rows not received yet black,
-// REF/ZERO/GAIN, period line, TX/RX markers.
+// period line, TX/RX markers.
 function _render2d() {
   const W = canvas.width, H = canvas.height;
   if (!off2d || off2d.width !== nBins) {
@@ -334,19 +297,13 @@ function _render2d() {
     off2dCtx = off2d.getContext('2d');
     off2dImg = off2dCtx.createImageData(nBins, MAX_ROWS);
   }
-  const lut = new Uint8Array(256);
-  for (let i = 0; i < 256; i++) {
-    let v = Math.max(0, i / 255 + (paletteRef - 0.15) - paletteZero);
-    v = (v - 0.5) * paletteGain + 0.5;
-    lut[i] = Math.round(Math.max(0, Math.min(1, v)) * 255);
-  }
   const px = off2dImg.data;
   px.fill(0);
   for (let y = 0; y < rowsFilled; y++) {
     const src = ((writeRow - 1 - y + MAX_ROWS * 2) % MAX_ROWS) * nBins;
     let o = y * nBins * 4;
     for (let x = 0; x < nBins; x++, o += 4) {
-      const c = lut[dataBuf[src + x]] * 4;
+      const c = dataBuf[src + x] * 4;
       px[o] = palette2d[c]; px[o + 1] = palette2d[c + 1]; px[o + 2] = palette2d[c + 2]; px[o + 3] = 255;
     }
   }
@@ -369,19 +326,6 @@ function _render2d() {
   ctx2d.fillStyle = 'rgb(69,217,84)';
   ctx2d.fillRect(_freqToFrac(rxFreqHz) * W - 1.5, 0, 3, H);
 }
-
-// Selectable palette (wf_palettes.js) - "default" = PALETTE_STOPS above.
-function _paletteRGBA(name) {
-  const n = name || window.WfPalettes?.current() || 'default';
-  return window.WfPalettes?.rgba(n) || _buildPaletteRGBA();
-}
-window.WfPalettes?.onChange((name) => {
-  if (ctx2d) { palette2d = _paletteRGBA(name); _requestRender(); return; }
-  if (!gl || !paletteTex) return;
-  gl.bindTexture(gl.TEXTURE_2D, paletteTex);
-  gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 256, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, _paletteRGBA(name));
-  _requestRender();
-});
 
 function _reallocDataTextureIfNeeded() {
   if (dataBuf && dataBuf.length === nBins * MAX_ROWS) return;
@@ -456,8 +400,7 @@ function init() {
   _waitAndInit(30);
 }
 
-// Frequency scale above the waterfall (e.g. "500", "1000", "1500"...), in
-// the style of the reference JTDX. Rendered as lightweight HTML elements
+// Frequency scale above the waterfall (e.g. "500", "1000", "1500"...). Rendered as lightweight HTML elements
 // positioned as a percentage of the container's width — simpler and
 // crisper (native browser font) than drawing text in WebGL/Canvas.
 // ── CQ-caller flags (clickable, like waterfall.js's DX-spot flags for
@@ -591,7 +534,7 @@ function setScopeDecodeMode(mode) {
 }
 
 function onTxFreqUpdate(msg) {
-  if (msg.freqHz !== undefined) txFreqHz = msg.freqHz;
+  if (msg.freqHz !== undefined && _fromServer('tx', msg.freqHz)) txFreqHz = msg.freqHz;
   if (msg.frozen !== undefined) txFrozen = msg.frozen;
   _updateLabels();
   _requestRender();
@@ -599,6 +542,7 @@ function onTxFreqUpdate(msg) {
 
 
 function setRxFreq(freqHz) {
+  if (!_fromServer('rx', freqHz)) return;
   rxFreqHz = freqHz;
   _updateLabels();
   _requestRender();
@@ -615,44 +559,80 @@ function _freqToPx(freqHz) {
   return rect.left + _freqToFrac(freqHz) * rect.width;
 }
 
-function _onMouseDown(ev) {
-  if (!canvas) return;
-  const distTx = Math.abs(ev.clientX - _freqToPx(txFreqHz));
-  const distRx = Math.abs(ev.clientX - _freqToPx(rxFreqHz));
+// Dragging: the marker follows the mouse on this page at once and the server
+// is told alongside, a few times a second. Its answers come later than the
+// mouse moves, so they wait until the one for the last position arrives.
+const DRAG_SEND_MS = 80, DRAG_SETTLE_MS = 1000;
+let _grab = 0, _sendT = null, _sentAt = 0, _settleT = null;
+const _own = { tx: null, rx: null };       // position set here, not confirmed yet
+const _srv = { tx: null, rx: null };       // the last one reported by the server
 
-  // If the click is close to an EXISTING marker, we grab ONLY that one
-  // (independent dragging). Otherwise it's a "new spot" — we immediately
-  // move BOTH markers there (ft8_set_both_freq), and the user can
-  // continue dragging as a new starting point for both.
-  if (distTx <= DRAG_HIT_PX && distTx <= distRx) {
-    // Blokada TX (Hold) zatrzymuje tylko AUTOMATYCZNE przesuwanie TX (za
-    // korespondentem, klik w stacje) - recznie znacznik da sie przeciagnac.
-    _dragging = 'tx';
-  } else if (distRx <= DRAG_HIT_PX) {
-    _dragging = 'rx';
-  } else {
-    // Click on an empty spot on the waterfall: move BOTH markers there.
-    const freq = _pxToFreq(ev.clientX);
-    window.WS?.send({ type: 'ft8_set_both_freq', freqHz: Math.round(freq) });
-    _dragging = 'both'; // allows continuing to drag both if the user hasn't released the button
-  }
+function _mayTx() { return window.VFO?.canControl ? VFO.canControl() : true; }
+function _dragSend() {
+  clearTimeout(_sendT); _sendT = null; _sentAt = Date.now();
+  const f = _own.rx ?? _own.tx;
+  if (f === null) return;
+  if (_dragging === 'tx') window.WS?.send({ type: 'ft8_set_tx_freq', freqHz: f, manual: true });
+  else if (_dragging === 'rx') window.WS?.send({ type: 'ft8_set_rx_freq', freqHz: f });
+  else window.WS?.send({ type: 'ft8_set_both_freq', freqHz: f });
+}
+function _dragTo(clientX) {
+  const f = Math.round(Math.max(200, Math.min(2900, _pxToFreq(clientX + _grab))));
+  if (_dragging !== 'rx' && !(_dragging === 'both' && txFrozen)) txFreqHz = _own.tx = f;
+  if (_dragging !== 'tx') rxFreqHz = _own.rx = f;
+  _updateLabels(); _requestRender();
+  if (!_sendT) _sendT = setTimeout(_dragSend, Math.max(0, _sentAt + DRAG_SEND_MS - Date.now()));
+}
+/** Position from the server: true = show it, false = our own one is newer. */
+function _fromServer(k, f) {
+  _srv[k] = f;
+  if (_own[k] === null) return true;
+  if (_dragging || Math.abs(_own[k] - f) >= 1) return false;
+  _own[k] = null;
+  return true;
+}
+function _settle() {                       // refused or limited by the server: its value counts
+  if (_own.tx !== null && _srv.tx !== null) txFreqHz = _srv.tx;
+  if (_own.rx !== null && _srv.rx !== null) rxFreqHz = _srv.rx;
+  _own.tx = _own.rx = null;
+  _updateLabels(); _requestRender();
+}
+/** The marker at this place of the screen: 'tx' | 'rx' | null */
+function _markerAt(x) {
+  const distTx = Math.abs(x - _freqToPx(txFreqHz)), distRx = Math.abs(x - _freqToPx(rxFreqHz));
+  return distTx <= DRAG_HIT_PX && distTx <= distRx ? 'tx' : distRx <= DRAG_HIT_PX ? 'rx' : null;
+}
+
+function _onMouseDown(ev) {
+  if (!canvas || ev.button) return;
   ev.preventDefault();
+  // Close to an EXISTING marker: only that one is dragged. An empty spot:
+  // BOTH markers jump there and can be dragged on together. Hold TX stops
+  // only the automatic changes of TX, by hand it can still be moved.
+  const hit = _markerAt(ev.clientX);
+  if (hit !== 'rx' && !_mayTx()) { window.UI?.radioBlockedToast?.(); return; }
+  clearTimeout(_settleT); _own.tx = _own.rx = null;
+  _srv.tx ??= txFreqHz; _srv.rx ??= rxFreqHz;
+  _dragging = hit || 'both';
+  _grab = hit ? _freqToPx(hit === 'tx' ? txFreqHz : rxFreqHz) - ev.clientX : 0;
+  if (!hit) _dragTo(ev.clientX);
 }
 
 function _onMouseMove(ev) {
-  if (!_dragging || !canvas) return;
-  const freq = Math.round(_pxToFreq(ev.clientX));
-  if (_dragging === 'tx') {
-    window.WS?.send({ type: 'ft8_set_tx_freq', freqHz: freq, manual: true });
-  } else if (_dragging === 'rx') {
-    window.WS?.send({ type: 'ft8_set_rx_freq', freqHz: freq });
-  } else if (_dragging === 'both') {
-    window.WS?.send({ type: 'ft8_set_both_freq', freqHz: freq });
+  if (!canvas) return;
+  if (!_dragging) {
+    if (ev.target === canvas) canvas.style.cursor = _markerAt(ev.clientX) ? 'ew-resize' : '';
+    return;
   }
+  if (ev.buttons === 0) { _onMouseUp(); return; }      // released outside the browser
+  _dragTo(ev.clientX);
 }
 
 function _onMouseUp() {
+  if (!_dragging) return;
+  if (_sendT) _dragSend();
   _dragging = null;
+  clearTimeout(_settleT); _settleT = setTimeout(_settle, DRAG_SETTLE_MS);
 }
 
 // Touch equivalents — translate the touch point's clientX into the same
@@ -719,7 +699,7 @@ function getTxFreq() {
 }
 
 function onRxFreqUpdate(msg) {
-  if (msg.freqHz !== undefined) rxFreqHz = msg.freqHz;
+  if (msg.freqHz !== undefined && _fromServer('rx', msg.freqHz)) rxFreqHz = msg.freqHz;
   _updateLabels();
   _requestRender();
 }
@@ -768,18 +748,15 @@ function _render() {
   gl.uniform1f(uLoc.uAspectPxY, canvas.height);
   gl.uniform1f(uLoc.uHasPeriodBoundary, periodBoundaryRow !== null ? 1.0 : 0.0);
   gl.uniform1f(uLoc.uPeriodBoundaryRow, periodBoundaryRow !== null ? periodBoundaryRow : 0.0);
-  gl.uniform1f(uLoc.uPaletteRef, paletteRef);
-  gl.uniform1f(uLoc.uPaletteZero, paletteZero);
-  gl.uniform1f(uLoc.uPaletteGain, paletteGain);
 
   gl.drawArrays(gl.TRIANGLES, 0, 6);
 }
 
 function onSplitStatus(msg) { /* split status - handled by wsjtx.js */ }
 
-window.WSJTXScope = { init, onWaterfallData, onTxFreqUpdate, onRxFreqUpdate, onSplitStatus,
+window.WSJTXScope = { paletteRGBA: _buildPaletteRGBA, init, onWaterfallData, onTxFreqUpdate, onRxFreqUpdate, onSplitStatus,
                         setRxFreq, setTxFreqManual, setRxFreqManual, rxEqTx, txEqRx, getRxFreq, getTxFreq, isTxFrozen,
                         toggleTxFreeze, setScopeDecodeMode,
-                        setPaletteReference, setPaletteZero, setPaletteGain,
                         refreshCqFlags: _renderCqFlags };
 })();
+

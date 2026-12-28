@@ -7,7 +7,7 @@
  *   4 chars (Square):  ...+ 0-9 x 0-9 - 2 x 1 degree
  *   6 chars (Subsq):   ...+ a-x x a-x - 5' x 2.5'
  *
- * Example: JO72 → SP3GSK QTH in Wielkopolska (Poland)
+ * Example: JO72 (western Poland)
  *   J = 9 (longitude +18°..+20°)
  *   O = 14 (latitude +50°..+52°)
  *   7 = (16°..18°) → longitude ~+16°

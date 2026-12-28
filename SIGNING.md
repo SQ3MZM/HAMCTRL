@@ -18,8 +18,8 @@ artifact end users download and run — see the
    `ham_audio.exe` before step 1, so PyInstaller can bundle it.
 3. Inno Setup (`HAMCTRL-installer.iss`) compiles `dist/HAM-RADIO-CTRL.exe`
    into the single-file installer `Output/HAMCTRL-Setup.exe`.
-4. `publish_release.ps1` uploads that installer to the project's GitHub
-   Releases (the rolling `latest` tag).
+4. `tools/publish_versioned_release.ps1` uploads that installer to the
+   project's GitHub Releases under the version tag (`vX.Y.Z`).
 
 All of the above runs on the maintainer's own build machine (not a
 GitHub-hosted CI runner). Source, build scripts, and release history are

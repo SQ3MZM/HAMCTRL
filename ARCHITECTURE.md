@@ -38,6 +38,21 @@ There is no database server — QSO logs live in a local SQLite file
 (`qso_db.py`), user accounts and config in JSON files, all under
 `%APPDATA%\HAMCTRL` at runtime (never in the repo — see `.gitignore`).
 
+## Repository layout
+
+| Path | Contents |
+|---|---|
+| `*.py` (root) | the server; `launcher.py` is the entry point, `webapp.py` the main module |
+| `contest.py`, `contest_templates.py` | contest rules, scoring, Cabrillo / EDI / ADIF export |
+| `digi.py`, `digi_modem.py`, `jtty_modem.py` | RTTY, PSK and JTTY: receive/transmit control and the modems |
+| `rigs/` | per-model radio profiles |
+| `public/` | the web UI |
+| `ham_audio/` | real-time audio and the FT8/FT4 decoder (Rust) |
+| `tests/` | tests, plain scripts: `python tests/test_<name>.py` |
+| `tools/` | release script, country list refresh |
+| `arduino/` | relay controller sketch |
+| `docs/` | screenshots |
+
 ## Why Python *and* Rust
 
 - **RX (receiving) FT8/FT4 decoding** runs in Rust
@@ -62,10 +77,10 @@ Rust FFT/decode  →  ft8_rust_receiver.py (TCP)  →  webapp.py::_ft8_rx_loop
 
 `qso_engine.py` is the single-QSO state machine plus the "Call 1st"
 queue. It has no network/asyncio dependency and a large, fast test suite
-(`test_qso_engine.py`, run as a plain script — **not** pytest):
+(`tests/test_qso_engine.py`, run as a plain script — **not** pytest):
 
 ```bash
-PYTHONIOENCODING=utf-8 python test_qso_engine.py
+PYTHONIOENCODING=utf-8 python tests/test_qso_engine.py
 ```
 
 (`PYTHONIOENCODING=utf-8` matters on Windows — the default console
@@ -126,8 +141,7 @@ click and the automation never key up at the same time.
 webapp.py (BUILD-... marker printed on startup/TX — bump it on real changes)
   → build_server.py  (PyInstaller, --clean, produces dist/HAM-RADIO-CTRL.exe)
   → HAMCTRL-installer.iss compiled with Inno Setup (ISCC.exe) → Output/HAMCTRL-Setup.exe
-  → publish_release.ps1 (gh CLI, uploads to the GitHub "latest" release tag)
-  → update.bat on a remote machine downloads and installs the new release
+  → tools/publish_versioned_release.ps1 (gh CLI, creates the vX.Y.Z GitHub release)
 ```
 
 **A Python source change alone does nothing** for anyone running the

@@ -50,8 +50,34 @@ function _getFilters() {
     band:    document.getElementById('log-filter-band')?.value  || '',
     mode:    document.getElementById('log-filter-mode')?.value  || '',
     user_id: document.getElementById('log-filter-user')?.value  || '',
+    log:     document.getElementById('log-filter-log')?.value   || 'normal',
   };
 }
+
+// ── Normal log / contests ─────────────────────────────────────────────────────
+// The list ends with the operator's own contests (value = contest id).
+async function _loadContests() {
+  const sel = document.getElementById('log-filter-log');
+  if (!sel) return;
+  try {
+    const token = localStorage.getItem('token') || '';
+    const r = await fetch('/api/contest', { headers: token ? { 'Authorization': `Bearer ${token}` } : {} });
+    if (!r.ok) return;
+    const was = sel.value;
+    sel.querySelectorAll('option[data-contest]').forEach(o => o.remove());
+    ((await r.json()).contests || []).forEach(c => {
+      const o = document.createElement('option');
+      o.value = c.id; o.dataset.contest = '1';
+      o.textContent = `${c.name} ${window.Contest?.day?.(c) || ''} (${c.qsos})`;
+      sel.appendChild(o);
+    });
+    sel.value = was;
+    if (sel.selectedIndex < 0) { sel.value = 'normal'; load(); }
+  } catch (e) {}
+}
+function pickLog() { _page = 1; load(); }
+
+function _logName() { return document.getElementById('log-filter-log')?.selectedOptions[0]?.text || ''; }
 
 async function _loadAdminUsers() {
   const wrap = document.getElementById('log-filter-user-wrap');
@@ -75,6 +101,8 @@ function clearFilters() {
     const el = document.getElementById(id);
     if (el) el.value = '';
   });
+  const which = document.getElementById('log-filter-log');
+  if (which) which.value = 'normal';
   _page = 1;
   load();
 }
@@ -94,6 +122,9 @@ async function load() {
   tbody.innerHTML = `<tr><td colspan="12" style="text-align:center;padding:20px;color:var(--dim);">${I18n.t('settings_loading')}</td></tr>`;
 
   const filters = _getFilters();
+  const contest = document.getElementById('log-filter-log')?.selectedOptions[0]?.dataset.contest ? filters.log : '';
+  _showContest(contest);
+  if (contest) return _loadContest(contest, filters);
   const token   = localStorage.getItem('token') || '';
   const params  = new URLSearchParams({
     page:    _page,
@@ -117,6 +148,55 @@ async function load() {
   } catch(e) {
     tbody.innerHTML = `<tr><td colspan="12" style="text-align:center;padding:20px;color:var(--red);">${I18n.t('log_error_prefix')}${e.message}</td></tr>`;
   }
+}
+
+// ── One contest: exchanges, points and multipliers instead of the usual columns
+let _ct = null;            // state of the contest shown
+function _showContest(id) {
+  const box = document.getElementById('log-ct'), tbl = document.getElementById('log-table');
+  if (!box || !tbl) return;
+  box.style.display = id ? '' : 'none'; tbl.style.display = id ? 'none' : '';
+  if (id) document.getElementById('log-table-body').innerHTML = '';     // no hidden check boxes
+  if (!id || _ct?.id !== id) { _ct = null; box.innerHTML = ''; }
+}
+async function _loadContest(id, f) {
+  const box = document.getElementById('log-ct');
+  let c;
+  try { c = await Contest.full(id); }
+  catch (e) { _ct = null; box.innerHTML = `<div style="text-align:center;padding:20px;color:var(--red);">${_esc(I18n.t('log_error_prefix') + e.message)}</div>`; return; }
+  if (document.getElementById('log-filter-log')?.value !== id) return;  // another log was picked meanwhile
+  _ct = c;
+  const day = s => s.replace(/-/g, ''), phone = m => /^(SSB|USB|LSB)$/i.test(m) ? 'SSB' : String(m).toUpperCase();
+  let rows = c.last.filter(q => (!f.call || q.call.includes(f.call)) && (!f.band || q.band === f.band) && (!f.mode || phone(q.mode) === phone(f.mode))
+    && (!f.from || q.qso_date >= day(f.from)) && (!f.to || q.qso_date <= day(f.to)));
+  if (_sortCol === 'call') rows.sort((a, b) => a.call < b.call ? -1 : a.call > b.call ? 1 : 0);
+  if (_sortDir === (_sortCol === 'call' ? 'desc' : 'asc')) rows.reverse();
+  _total = rows.length;
+  _page = Math.min(_page, Math.max(1, Math.ceil(_total / _perPage)));
+  _renderPagination();
+  const cnt = document.getElementById('log-count');
+  if (cnt) cnt.textContent = `${_total} QSO`;
+  const t = k => _esc(I18n.t(k)), s = c.score, mult = c.def.mult.length || c.def.bonus.length, km = c.def.fields.some(x => x.k === 'loc');
+  const what = q => (q.new || []).map((k, i) => /^(zone|itu)$/.test(k) && /[A-Z]/.test(q.vals[i]) ? q.vals[i] : `${I18n.t('ct_m_' + k)} ${q.vals[i]}`).join(', ');
+  box.innerHTML = `<div class="log-ct-head"><b>${_esc(c.name)}</b><span>${_esc([Contest.day(c), c.call, c.grid, `${s.qsos} QSO`, `${I18n.t('ct_t_score')} ${s.total.toLocaleString()}`].filter(Boolean).join(' · '))}</span>
+      ${Contest.files(c).map(x => `<button class="save-btn" data-x="${x.fmt}" data-b="${x.band}">${x.fmt === 'edi' ? `EDI ${x.band}` : t('ct_file_cbr')}</button>`).join('')}
+      <button class="save-btn" data-x="adi">${t('ct_file_adi')}</button><button class="save-btn" data-st>${t('ct_station_btn')}</button></div>
+    <table style="width:100%;border-collapse:collapse;font-family:var(--mono);font-size:12px;"><thead><tr style="background:var(--panel2);border-bottom:1px solid var(--border);">
+      <th class="log-th" style="width:28px;text-align:center;"><input type="checkbox" onclick="QSOLog.selectAll(this)" title="${t('log_select_all_title')}" style="width:13px;height:13px;cursor:pointer;accent-color:var(--red);"></th>
+      <th class="log-th" onclick="QSOLog.sort('date')" style="cursor:pointer;">UTC ↕</th><th class="log-th" onclick="QSOLog.sort('call')" style="cursor:pointer;">CALL ↕</th>
+      ${['log_pasmo_lbl', 'log_mode_lbl', 'ct_th_sent', 'ct_th_rcvd', ...(km ? ['KM'] : []), 'ct_th_points', ...(mult ? ['ct_mult'] : []), 'log_field_country_lbl', 'log_th_actions'].map(k => `<th class="log-th">${k === 'KM' ? k : t(k)}</th>`).join('')}</tr></thead>
+    <tbody class="log-ct-body">${rows.slice((_page - 1) * _perPage, _page * _perPage).map(q => {
+      const name = window.NewOnes?.entity?.(q.call)?.name || '';
+      return `<tr data-id="${_esc(q.id)}"><td style="text-align:center;padding:0 4px;"><input type="checkbox" class="qso-chk" data-id="${_esc(q.id)}" style="width:13px;height:13px;cursor:pointer;accent-color:var(--red);"></td>
+        <td>${q.qso_date.slice(6, 8)}.${q.qso_date.slice(4, 6)} ${q.time_on.slice(0, 2)}:${q.time_on.slice(2, 4)}</td><td class="log-call">${_esc(q.call)}</td><td>${_esc(q.band)}</td><td>${_esc(q.mode)}</td>
+        <td>${_esc(q.sent)}</td><td>${_esc(q.rcvd)}</td>${km ? `<td>${q.km ?? ''}</td>` : ''}
+        <td${q.dupe || q.missing.length ? ' style="color:var(--red)"' : ''}>${q.dupe ? t('ct_t_dupe') : q.missing.length ? t('ct_t_missing') : q.points}</td>
+        ${mult ? `<td style="color:var(--amber)">${_esc(what(q))}</td>` : ''}<td>${_flagFor(q.call, name)} ${_esc(name)}</td>
+        <td style="display:flex;gap:4px;"><button class="log-action-btn" data-edit>${t('log_row_edit_btn')}</button><button class="log-action-btn del" onclick="QSOLog.deleteQSO('${_esc(q.id)}')">${t('common_delete_btn')}</button></td></tr>`;
+    }).join('') || `<tr><td colspan="12" style="text-align:center;padding:20px;color:var(--dim);">${t('log_no_qso')}</td></tr>`}</tbody></table>`;
+  box.querySelectorAll('[data-x]').forEach(b => { b.onclick = () => Contest.download(c, b.dataset.x, b.dataset.b); });
+  box.querySelector('[data-st]').onclick = () => Contest.openStation(c, null, load);
+  box.querySelectorAll('[data-edit]').forEach(b => { b.onclick = () => Contest.editQso(b.closest('tr').dataset.id, c, load); });
 }
 
 // ── Rendering the table ────────────────────────────────────────────────────────
@@ -149,7 +229,7 @@ function _renderTable(qsos) {
       <td>${_esc(q.rst_sent)}</td>
       <td>${_esc(q.rst_rcvd)}</td>
       <td>${_esc(q.gridsquare)}</td>
-      <td style="max-width:130px;overflow:hidden;text-overflow:ellipsis;">${_esc(q.comment)}</td>
+      <td style="max-width:130px;overflow:hidden;text-overflow:ellipsis;" title="${_esc(q.comment)}">${_esc(q.comment)}</td>
       <td style="display:flex;gap:4px;">
         <button class="log-action-btn" onclick="QSOLog.openEdit('${_esc(q.id)}')">${I18n.t('log_row_edit_btn')}</button>
         <button class="log-action-btn del" onclick="QSOLog.deleteQSO('${_esc(q.id)}')">${I18n.t('common_delete_btn')}</button>
@@ -443,6 +523,7 @@ async function _exportFetch(format) {
     .map(el => el.dataset.id).filter(Boolean);
 
   const params = new URLSearchParams({ format });
+  let name_part = '';
   if (selectedIds.length) {
     // Export the selected entries by ID
     params.set('ids', selectedIds.join(','));
@@ -453,6 +534,7 @@ async function _exportFetch(format) {
     for (const [k, v] of Object.entries(filters)) {
       if (v) params.set(k, v);
     }
+    if (filters.log !== 'normal') name_part = '_' + _logName().replace(/ \(\d+\)$/, '').replace(/[^\p{L}\d-]+/gu, '_');
   }
 
   try {
@@ -462,8 +544,8 @@ async function _exportFetch(format) {
     if (!r.ok) throw new Error(`HTTP ${r.status}`);
     const blob = await r.blob();
     const ext  = format === 'csv' ? 'csv' : 'adi';
-    const scope = selectedIds.length ? `_wybrane_${selectedIds.length}` : '';
-    const name = `qso_log${scope}_${new Date().toISOString().slice(0,10)}.${ext}`;
+    const scope = selectedIds.length ? `_selected_${selectedIds.length}` : '';
+    const name = `qso_log${name_part}${scope}_${new Date().toISOString().slice(0,10)}.${ext}`;
     const url  = URL.createObjectURL(blob);
     const a    = document.createElement('a');
     a.href = url; a.download = name; a.click();
@@ -476,7 +558,11 @@ async function _exportFetch(format) {
   }
 }
 
-function exportADI() { _exportFetch('adi'); }
+function exportADI() {
+  // A whole contest: the file with the description of the contest
+  if (_ct && !document.querySelector('.qso-chk:checked')) return Contest.download(_ct, 'adi');
+  _exportFetch('adi');
+}
 function exportCSV() { _exportFetch('csv'); }
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
@@ -573,6 +659,15 @@ async function quickLog(overrides = {}) {
     comment:   '',
     ...overrides,
   };
+  // An open contest that covers this band and mode takes the contact
+  // (`overrides` = an automatic log, where nobody can fill in what is missing)
+  if (window.Contest?.here?.()) {
+    if (!overrides.time_on) await Contest.barFilled(call);
+    const miss = overrides.time_on ? '' : Contest.barMissing();
+    if (miss) { _setStatus(miss, 'red'); return; }
+    const v = Contest.barValues();
+    Object.assign(qso, { contest_id: 'auto', srx: v.nr || '', exch: v });
+  }
 
   const token = localStorage.getItem('token') || '';
   try {
@@ -592,6 +687,7 @@ async function quickLog(overrides = {}) {
       callEl.style.color = '';
       callEl.style.borderColor = '';
       document.getElementById('qlog-grid').value = '';
+      window.Contest?.barClear?.();
       callEl.focus();
       S._qlogPinnedFreq = null;
       // Programmatic clear above doesn't fire 'input' - without this the
@@ -705,7 +801,7 @@ function _parseADIF(text) {
       time_on:       fields.TIME_ON || '000000',
       time_off:      fields.TIME_OFF || fields.TIME_ON || '000000',
       band:          fields.BAND || '',
-      mode:          fields.MODE || '',
+      mode:          /^(PSK31|PSK63|PSK125|FT4|JTTY|USB|LSB)$/i.test(fields.SUBMODE || '') ? fields.SUBMODE.toUpperCase() : fields.MODE || '',
       freq:          fields.FREQ || '',
       rst_sent:      fields.RST_SENT || '',
       rst_rcvd:      fields.RST_RCVD || '',
@@ -739,6 +835,10 @@ function _parseADIF(text) {
       pota_ref:      fields.POTA_REF || '',
       sota_ref:      fields.SOTA_REF || '',
       wwff_ref:      fields.WWFF_REF || '',
+      contest:       fields.CONTEST_ID || '',
+      stx:           fields.STX || '',
+      srx:           fields.SRX || '',
+      ...(fields.SRX_STRING ? { exch: { text: fields.SRX_STRING } } : {}),
     });
   }
 
@@ -749,8 +849,7 @@ function _parseADIF(text) {
 function selectAll(chk) {
   const boxes = document.querySelectorAll('.qso-chk');
   boxes.forEach(el => el.checked = chk.checked);
-  // FIX (2026-09-06, live report: "po zaznaczeniu ALL QSO eksportuje tylko
-  // 50") — this checkbox only reaches rows CURRENTLY IN THE DOM, i.e. one
+  // FIX — this checkbox only reaches rows CURRENTLY IN THE DOM, i.e. one
   // page (_perPage=50), not the whole (possibly filtered) log. _exportFetch
   // then sees non-empty selectedIds and exports exactly those checked rows
   // (Priority 1) instead of falling through to the whole-log/filter export
@@ -786,15 +885,21 @@ async function deleteSelected() {
 }
 
 async function deleteAll() {
+  // One contest: its contacts and the contest itself, with its name
+  if (_ct) return Contest.remove(_ct, async () => {
+    document.getElementById('log-filter-log').value = 'normal'; _page = 1; await _loadContests(); load();
+  });
   const sel      = document.getElementById('log-filter-user');
   const userId   = sel?.value || '';
   const userName = sel?.selectedOptions[0]?.text || '';
-  const who      = userId ? I18n.t('log_delete_all_specific_user').replace('{name}', userName) : I18n.t('log_delete_all_everyone');
+  const which    = _getFilters().log;
+  const who      = (userId ? I18n.t('log_delete_all_specific_user').replace('{name}', userName) : I18n.t('log_delete_all_everyone'))
+    + ` — ${_logName()}`;
   if (!await window.UI?.confirmModal(I18n.t('log_confirm_delete_all_1').replace('{who}', who), { danger: true, okLabel: I18n.t('common_delete_btn') })) return;
   if (!await window.UI?.confirmModal(I18n.t('log_confirm_delete_all_2').replace('{who}', who), { danger: true, okLabel: I18n.t('log_yes_delete_btn') })) return;
   const token = localStorage.getItem('token') || '';
   const h = {'Authorization': `Bearer ${token}`};
-  const url = userId ? `/api/qsolog/all?user_id=${userId}` : '/api/qsolog/all';
+  const url = '/api/qsolog/all?' + new URLSearchParams({ log: which, ...(userId ? { user_id: userId } : {}) });
   try {
     const r = await fetch(url, {method:'DELETE', headers:h});
     const res = await r.json();
@@ -839,7 +944,7 @@ async function checkWorkedBefore() {
         badge.style.color = 'var(--amber)';
         badge.style.background = 'rgba(var(--amber-rgb),0.15)';
       } else if (d.worked) {
-        badge.textContent = `✓ NOWY BAND (${d.count}× wcześniej)`;
+        badge.textContent = I18n.t('log_new_band').replace('{n}', d.count);
         badge.style.color = 'var(--green)';
         badge.style.background = 'rgba(var(--green-rgb),0.15)';
       } else {
@@ -915,8 +1020,8 @@ window.QSOLog = {
   prevPage, nextPage,
   openNew, openEdit, closeModal, saveQSO, deleteQSO, toggleSatFields, autoFillCountry, lookupCall,
   exportADI, exportCSV, getFilters: _getFilters,
-  loadAdminUsers: _loadAdminUsers,
-  checkWorkedBefore,
+  loadAdminUsers: _loadAdminUsers, loadContests: _loadContests, pickLog,
+  checkWorkedBefore, freqToBand: _freqToBand,
   checkQuickLogWorkedBefore,
   updateQuickLogHint: _updateQuickLogHint,
 };

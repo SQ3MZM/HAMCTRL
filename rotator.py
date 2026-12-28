@@ -97,7 +97,7 @@ class Rotator:
         as a complete 13-byte frame, so a 6-byte STOP either got dropped as
         an incomplete frame or desynced the controller's frame parser
         ahead of the next legitimate SET the move loop sends a few seconds
-        later - matching exactly what was reported live: pressing STOP
+        later - so pressing STOP
         almost always made the rotor carry on (or resume) toward its last
         commanded azimuth instead of stopping."""
         return bytes([0x57, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x0F, 0x20])
@@ -291,8 +291,7 @@ class Rotator:
 
     def stop(self) -> bool:
         """Returns True if the stop command was actually written to the
-        port. FIX (reported live 2026-08-24: "wcisniecie pokazuje okno
-        stop ale leci dalej, w ogole nie reaguje") - this used to call
+        port. FIX - this used to call
         _write() and ignore its return value entirely, then UNCONDITIONALLY
         set self.moving=False and broadcast "stopped" to every client - so
         if the port write silently failed (not open, or a transient

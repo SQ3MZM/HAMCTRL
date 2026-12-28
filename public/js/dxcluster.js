@@ -233,7 +233,7 @@ window.DXCluster = (function() {
 
     // Digital modes: ALWAYS USB (that's the standard, even on 40m/80m).
     // The radio can be in USB or USB-D - both work, USB-D is better (filter).
-    const DIGI = ['FT8', 'FT4', 'RTTY', 'PSK', 'PSK31', 'JT65', 'JT9',
+    const DIGI = ['FT8', 'FT4', 'RTTY', 'JTTY', 'PSK', 'PSK31', 'JT65', 'JT9',
                   'DIGI', 'DATA', 'MFSK', 'OLIVIA', 'JS8', 'WSPR',
                   'MSK144', 'Q65'];
     if (DIGI.includes(m)) return 'USB';
@@ -289,6 +289,9 @@ window.DXCluster = (function() {
       window.UI?.showToast?.(I18n.t('dx_cant_qsy').replace('{reason}', reason), 'error');
       return;
     }
+
+    // RTTY and PSK have their own window
+    if (window.Digi?.openSpot?.(freq_hz, mode, call)) return;
 
     // Use the proven UI.sendFreq — calls _canControlRadio, updates S.freq,
     // updateFreqDisplay, updateVFOBadges, scheduleBandMemorySave, and

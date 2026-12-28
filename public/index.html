@@ -11,8 +11,7 @@
      ZUPELNIE INNA, wczesniejsza funkcja (wybor wariantu koloru blue/mono/
      amber-classic w PROFIL, patrz UI.setTheme w ui.js) na tym samym
      elemencie <html>. Uzycie tego samego atrybutu dla obu kolidowalo i
-     psulo wybor wariantu koloru (live report 2026-10-15: "przestaly
-     dzialac kolory bursztyn/crt"). -->
+     psulo wybor wariantu koloru. -->
 <script>
   (function () {
     try {
@@ -24,7 +23,7 @@
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600;700;800&family=Plus+Jakarta+Sans:wght@400;500;600;700;800&display=swap" rel="stylesheet">
-<link rel="stylesheet" href="css/style.css?v=202612270000">
+<link rel="stylesheet" href="css/style.css?v=202612291800">
 <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/tabler-icons/2.47.0/iconfont/tabler-icons.min.css">
 <!-- opus-decoder.min.js usuniety: audio dekodowane natywnym AudioDecoder
      (Web Codecs API, patrz initOpusDecoder w ws.js). Biblioteka WASM byla
@@ -36,7 +35,7 @@
      przez JS (transform:scale) wg viewportu — gwarantuje identyczne
      pozycje px-perfect wszystkich elementow na kazdym ekranie/rozmiarze
      okna. Patrz funkcja updateScale na koncu pliku. Topbar jest TERAZ w
-     srodku (nie poza) — "opcja 2" (2026-10-16, user decision): skalowany
+     srodku (nie poza) (2026-10-16): skalowany
      razem z reszta UI, co daje naprawde jednoekranowy uklad Radio/FT8 bez
      przewijania strony; position:sticky usuniete (i tak nie dzialal
      poprawnie na potomku transform:scale, patrz historia tego pliku),
@@ -54,7 +53,7 @@
     <button class="tab-btn" onclick="UI.setPage('profile')" data-perm="view" id="tab-profile" data-i18n="tab_profile">👤 PROFIL</button>
     <button class="tab-btn" onclick="UI.setPage('log')" data-perm="view" id="tab-log" data-i18n="tab_log">LOG QSO</button>
     <button class="tab-btn" onclick="UI.setPage('config')" data-perm="settings" id="tab-config" data-i18n="tab_config">KONFIGURACJA</button>
-      <button class="tab-btn" id="tab-wsjtx" onclick="UI.setPage('wsjtx')" data-perm="view">FT8/WSJT-X</button>
+      <button class="tab-btn" id="tab-wsjtx" onclick="UI.setPage('digital')" data-perm="view">FT8 / DIGI</button>
     <button class="tab-btn" id="tab-dxcluster" onclick="UI.setPage('dxcluster')" data-perm="view">📡 DX CLUSTER</button>
     <button class="tab-btn" id="tab-internet" onclick="UI.setPage('internet')" data-perm="admin">🌐 INTERNET</button>
     <button class="tab-btn" id="tab-admin" onclick="UI.setPage('admin')" style="display:none" data-i18n="tab_admin">ADMIN</button>
@@ -73,8 +72,7 @@
       <button class="lang-switch-btn" id="theme-switch" onclick="Theme.toggle()" title="Jasny / ciemny motyw">🌙</button>
       <button class="lang-switch-btn" id="lang-switch" onclick="I18n.toggle()" title="Switch language / Zmien jezyk">PL</button>
       <!-- Czat — skrót do panelu w OPERATORZY (2026-09-03): ten panel wymaga
-           przewinięcia strony żeby go zobaczyć (patrz CLAUDE.md notatka o
-           tej samej sesji), więc badge tutaj daje znać o nowej wiadomości
+           przewinięcia strony żeby go zobaczyć, więc badge tutaj daje znać o nowej wiadomości
            bez konieczności ciągłego przewijania w dół. Klik przewija płynnie
            do panelu (Chat.scrollToChat, chat.js) i czyści licznik. -->
       <a class="lang-switch-btn" href="javascript:void(0)" onclick="Chat.scrollToChat()" data-i18n-title="chat_hdr" title="Czat" style="position:relative;">💬<span id="chat-badge" class="chat-badge" hidden>0</span></a>
@@ -300,7 +298,7 @@
           </span>
         </div>
         <!-- RIT/ΔTX removed 2026-10-18 - Hz-set gave NG on this radio, no
-             fix found, dropped per user decision. -->
+             fix found, dropped. -->
       </div>
 
       <!-- S-meter + PTT -->
@@ -379,12 +377,14 @@
           border-radius:3px;color:var(--text);text-transform:uppercase;"
           onkeydown="if(event.key==='Enter')QSOLog.quickLog()"
           oninput="QSOLog.updateQuickLogHint()">
+        <span id="qlog-ct"></span>
         <button onclick="QSOLog.quickLog()"
           style="font-family:var(--mono);font-size:10px;letter-spacing:1px;
           padding:2px 12px;background:rgba(76,219,106,0.12);border:1px solid var(--green2);
           border-radius:3px;color:var(--green);cursor:pointer;flex-shrink:0;">LOG</button>
         <span id="qlog-status" style="font-family:var(--mono);font-size:10px;
           color:var(--dim);flex:1;text-align:right;"></span>
+        <button id="qlog-ct-btn" onclick="Contest.open()" data-i18n-title="ct_open_tip" title="Zawody: wynik, eksport, start nowych">ZAWODY</button>
       </div>
       <div class="rf-buttons-row">
         <!-- A<->B / A->B / SPLIT — przeniesione z wiersza krokow strojenia,
@@ -420,11 +420,9 @@
           <span id="smeter-text" style="font-family:var(--mono);font-size:10px;color:var(--green)">S0</span>
         </div>
         <div style="display:flex;align-items:center;gap:8px;">
-          <!-- SPAN/PEAK usuniete stad (2026-10-17, na zadanie uzytkownika:
-               "w gornej belce jest peak i span i nadole jest tez" -
-               zdublowane z dolnym paskiem softkeys (#wf-btn-span/#wf-btn-peak,
+          <!-- SPAN/PEAK usuniete stad (2026-10-17) - zdublowane z dolnym paskiem softkeys (#wf-btn-span/#wf-btn-peak,
                _updateSoftkeys() w waterfall.js), ktory jest pelnoprawnym
-               zamiennikiem - zweryfikowano na zywo ze cycleSpan()/
+               zamiennikiem - cycleSpan()/
                togglePeak() poprawnie zmieniaja stan. #wf-span-select i
                #wf-peak-toggle byly tylko SYNC-TARGETAMI (if(sel)/if(chk),
                zrodlem prawdy jest localStorage['wf_span_hz'] + _peakEnabled),
@@ -490,8 +488,7 @@
     </div><!-- /tile-wf -->
 
     <!-- ═══════════════════════════════ ROTATOR ════════════════════════════════ -->
-    <!-- FIX (2026-09-03, reported live: "jak nie ma pozwolenia na rotor to
-         widnieje pusta ramka w jego miejscu"): this tile used to be
+    <!-- FIX: this tile used to be
          data-perm="rotator" (display:none for anyone lacking the granular
          permission). .tile-rotator is explicitly placed at grid-column:4
          (style.css) - that column track is always reserved by
@@ -621,8 +618,7 @@
         </div>
 
         <!-- Lista zalogowanych -->
-        <!-- max-height shrunk 200px->90px (2026-09-03, live report: "musze
-             przewijac strone"): CZAT was added below this same tile
+        <!-- max-height shrunk 200px->90px: CZAT was added below this same tile
              (see further down) and the combined height pushed the whole
              RADIO page past the viewport, forcing a page-level scroll
              just to reach the chat input. 200px assumed many operators
@@ -702,12 +698,16 @@
   <!-- ── GÓRNY PASEK STATUSU (dwie linie, przejete z forka 2026-10-17) ── -->
   <div class="wsjtx-topbar">
     <div class="wj-topbar-row-1">
-      <div class="wsjtx-freq" id="wj-freq">14.074.000</div>
-
-      <div class="wj-mode-switch" id="wj-mode-switch" data-i18n-title="wj_decode_mode_title" title="Tryb dekodowania">
-        <button class="wj-mode-btn active" id="wj-mode-ft8-btn" onclick="WSJTX.setDecodeMode('FT8')">FT8</button>
-        <button class="wj-mode-btn" id="wj-mode-ft4-btn" onclick="WSJTX.setDecodeMode('FT4')">FT4</button>
+      <!-- same place and look as the one in the DIGI window (js/digi.js) -->
+      <div class="wj-mode-switch" id="wj-mode-switch" data-i18n-title="wj_mode_switch_title" title="Emisja: FT8, FT4 albo okno RTTY / PSK / JTTY">
+        <button class="wj-mode-btn active" id="wj-mode-ft8-btn" onclick="Digi.pick('FT8')">FT8</button>
+        <button class="wj-mode-btn" id="wj-mode-ft4-btn" onclick="Digi.pick('FT4')">FT4</button>
+        <button class="wj-mode-btn" onclick="Digi.pick('RTTY')">RTTY</button>
+        <button class="wj-mode-btn" onclick="Digi.pick('PSK')">PSK</button>
+        <button class="wj-mode-btn" onclick="Digi.pick('JTTY')">JTTY</button>
       </div>
+
+      <div class="wsjtx-freq" id="wj-freq">14.074.000</div>
 
       <select id="wj-band-select" class="wj-band-select" data-i18n-title="wj_band_select_title" title="Wybierz pasmo i przestrój radio na standardowa czestotliwosc"
               onchange="WSJTX.tuneToBand(this.value)">
@@ -716,41 +716,12 @@
 
       <div class="wsjtx-status-pill" id="wj-status-pill">○ OFFLINE</div>
 
-      <!-- Kontrolki palety wodospadu (Reference/Zero/Gain). margin-left:auto
-           (2026-10-21, live request) pushes this group and everything after
-           it (TUNE, HIDE WORKED) to the right edge, leaving a gap mid-row. -->
-      <div style="margin-left:auto;display:flex;align-items:center;gap:8px;padding:0 8px;border-left:1px solid var(--wj-border);border-right:1px solid var(--wj-border);font-family:var(--mono);font-size:12px;color:var(--wj-text-dim);">
-        <label data-i18n-title="wj_ref_title" title="Reference: przesuniecie punktu 'typowego szumu' na palecie. Wyzej = wodospad jasniejszy dla szumu.">REF:
-          <input type="range" id="wj-palette-ref" min="0" max="100" value="15" step="1"
-            oninput="WSJTXScope.setPaletteReference(this.value/100);document.getElementById('wj-palette-ref-val').textContent=this.value"
-            style="width:55px;accent-color:var(--green);vertical-align:middle;cursor:pointer;">
-          <span id="wj-palette-ref-val" style="width:20px;display:inline-block;text-align:right;">15</span>
-        </label>
-        <label data-i18n-title="wj_zero_title" title="Zero: odcina najslabsze sygnaly (podnosi 'dol' palety). Wyzej = wiecej szumu tla znika w czern.">ZERO:
-          <input type="range" id="wj-palette-zero" min="0" max="60" value="0" step="1"
-            oninput="WSJTXScope.setPaletteZero(this.value/100);document.getElementById('wj-palette-zero-val').textContent=this.value"
-            style="width:55px;accent-color:var(--amber);vertical-align:middle;cursor:pointer;">
-          <span id="wj-palette-zero-val" style="width:20px;display:inline-block;text-align:right;">0</span>
-        </label>
-        <label data-i18n-title="wj_gain_title" title="Gain: kontrast krzywej. Wyzej = mocniejsze rozroznienie miedzy szumem a sygnalem.">GAIN:
-          <input type="range" id="wj-palette-gain" min="30" max="300" value="100" step="5"
-            oninput="WSJTXScope.setPaletteGain(this.value/100);document.getElementById('wj-palette-gain-val').textContent=(this.value/100).toFixed(1)"
-            style="width:55px;accent-color:var(--red);vertical-align:middle;cursor:pointer;">
-          <span id="wj-palette-gain-val" style="width:22px;display:inline-block;text-align:right;">1.0</span>
-        </label>
-        <select class="wf-palette-select" id="wj-palette-select" onchange="WfPalettes.set(this.value)"
-          style="font-family:var(--mono);font-size:11px;padding:2px 4px;width:150px;flex:none;">
-          <option value="default" data-i18n="wf_pal_default">PALETA: KLASYCZNA</option>
-          <option value="sdr" data-i18n="wf_pal_sdr">PALETA: SDR</option>
-          <option value="mono" data-i18n="wf_pal_mono">PALETA: MONO</option>
-          <option value="warm" data-i18n="wf_pal_warm">PALETA: CIEPŁA</option>
-        </select>
-        <button onclick="WSJTX.resetPaletteAdjust()" data-i18n-title="wj_reset_palette_title" title="Przywroc domyslne (REF=15, ZERO=0, GAIN=1.0)" class="wj-btn wj-btn-xs" style="padding:2px 6px;">↺</button>
-      </div>
+      <span style="margin-left:auto"></span>
 
       <button onclick="WSJTX.startTune()" class="wj-btn wj-btn-tune" id="wj-tune-btn" data-i18n-title="wj_tune_title" title="Nadaj stały ton dla strojenia ATU. Kliknij ponownie aby przerwać.">🎵 TUNE</button>
+      <button onclick="WSJTX.autoLevel()" class="wj-btn wj-btn-tune" id="wj-level-btn" data-perm="settings" data-i18n="wj_level" data-i18n-title="wj_level_title" title="Dobierz poziom nadawania digi do ALC na tym paśmie">🎚 POZIOM</button>
 
-      <label class="wj-topbar-check" data-i18n-title="wj_hide_worked_title" title="Ukryj stacje już zaliczone w logu QSO">
+      <label class="wj-topbar-check" data-i18n-title="wj_hide_worked_title" title="Ukryj w BAND ACTIVITY stacje już zaliczone w logu QSO (w oknie RX zostają widoczne)">
         <input type="checkbox" id="wj-hide-worked" onchange="WSJTX.toggleHideWorked(this)" style="accent-color:var(--amber);cursor:pointer;">
         HIDE WORKED
       </label>
@@ -784,16 +755,15 @@
           <div id="wj-clock-s">0</div>
         </div>
 
-        <!-- MUTE (2026-09-06, live request: "jeden lubi sluchac dekodow
-             nadawania, drugiemu to przeszkadza, per user") — per-operator
-             speaker mute, DIGI ONLY (confirmed live: musi dzialac wylacznie
+        <!-- MUTE (2026-09-06) — per-operator
+             speaker mute, DIGI ONLY (musi dzialac wylacznie
              gdy radio faktycznie jest w trybie digi - USB-D/PKTUSB na tym
              IC-7300 - i nie tykac SSB/CW, ktore maja juz swoj wlasny przycisk
              MON). Zaimplementowane w AudioControls (ws.js), zeby dzielic ten
              sam _masterGain co RX VOL, ale sprawdza aktualny tryb radia przed
              wyciszeniem. -->
         <button id="wj-mute-btn" onclick="AudioControls.toggleRxMute()"
-          title="Wycisz dzwiek RX na digi (FT8/FT4) — nie dotyka SSB/CW"
+          data-i18n-title="ui_rx_mute" title="Wycisz dźwięk RX na digi (FT8/FT4) — nie dotyka SSB/CW"
           class="wj-btn" style="padding:6px 10px;font-size:14px;line-height:1;">🔊</button>
 
         <!-- max-width+ellipsis (2026-09-03): d.text (the FT8 message being
@@ -801,8 +771,7 @@
              long message could grow this pill wide enough to push the row.
              Widened 280->440px (2026-10-20). A 2026-10-21 attempt switched
              this to wrap instead of truncate, but that made the row jump in
-             HEIGHT every time the pill's line count changed (live report:
-             "co chwile strona lata") and looked bad - reverted to a single
+             HEIGHT every time the pill's line count changed and looked bad - reverted to a single
              line, just with a much more generous cap (560px) that should
              comfortably cover any realistic message ("XX1XX DE SQ3MZM
              RR73" etc.). flex-shrink:0 is the actual fix (found live
@@ -818,7 +787,7 @@
 
       <!-- Przycisk START / STOP (własny RX) po prawej stronie dokładnie nad kolumną automatyki -->
       <div class="wj-topbar-right">
-        <button id="wj-own-rx-btn" onclick="WSJTX.toggleOwnRx()" class="wj-btn stopped" data-i18n-title="wj_own_rx_title" title="Wlasny dekoder FT8 (audio z radia, bez zewnetrznego WSJT-X)">▶ START (własny RX)</button>
+        <button id="wj-own-rx-btn" onclick="WSJTX.toggleOwnRx()" class="wj-btn stopped" data-i18n="wj_own_rx_start" data-i18n-title="wj_own_rx_title" title="Wlasny dekoder FT8 (audio z radia, bez zewnetrznego WSJT-X)">▶ START (własny RX)</button>
       </div>
     </div>
   </div>
@@ -864,7 +833,7 @@
                onchange="WSJTX.setRxFreqManual(this.value)">Hz
       </span>
       <div style="flex:1"></div>
-      <button onclick="WSJTX.haltTx()" class="wj-btn" id="wj-halt-tx-btn" style="border-color:#ef4444;color:#ef4444;" data-i18n-title="wj_halt_tx_title" title="Zatrzymaj TX po bieżącym oknie">⛔ HALT TX</button>
+      <button onclick="WSJTX.haltTx()" class="wj-btn" id="wj-halt-tx-btn" style="border-color:#ef4444;color:#ef4444;" data-i18n-title="wj_halt_tx_title" title="Zatrzymaj TX po bieżącym oknie">⛔ STOP TX</button>
       <button id="wj-tx-freeze-btn" onclick="WSJTX.toggleTxFreeze()" class="wj-btn" style="margin-left:6px;" data-i18n-title="wj_tx_freeze_title" title="Zamroz znacznik TX w wybranym miejscu — kliknij na waterfalllu aby ustawic pozycje TX, potem zamroz. RX nadal automatycznie podaza za wywolaniami adresowanymi do Ciebie.">🔓 TX WOLNY</button>
       <button id="wj-fake-split-toggle" onclick="WSJTX.toggleFakeSplit()" class="wj-btn" style="margin-left:6px;"
         data-i18n-title="wj_fake_split_title" title="Fake Split: przesuwa VFO na czas nadawania tak, zeby audio bylo blisko srodka filtra SSB (~1500Hz) — pelna moc, brak splatterow na krawedziach filtra. Steruje radiem podczas TX, VFO wraca po nadaniu.">⭕ Fake Split: OFF</button>
@@ -1080,8 +1049,7 @@
              overflow:hidden bez tego podzialu, wiec wypelnienie namiaru po
              wybraniu stacji (dluzszy tekst) obcinalo przyciski SP/LP/target
              po prawej - wygladalo jak zniknely, choc byly tylko wypchniete
-             poza krawedz. Zglaszone na zywo: "znacznik recznego wyboru
-             pozycji rotora zniknal jak tylko wybralem stacje do QSO". -->
+             poza krawedz. Dotyczylo to tez znacznika recznego wyboru pozycji rotora. -->
         <div style="overflow:hidden;white-space:normal;min-width:0;flex-shrink:1;line-height:1.5;">
           <span style="color:var(--dim);">AZ:</span>
           <strong id="wj-beam-az" style="color:#f59e0b;font-size:20px;margin:0 6px;">---°</strong>
@@ -1173,6 +1141,8 @@
 <!-- ─── PAGE: ROTATORY (standalone) usunieta — rotator dostepny na ekranie RADIO ── -->
 
 <!-- ─── PAGE: LOG QSO ───────────────────────────────────────────────────────── -->
+<!-- DIGI (RTTY, PSK, JTTY) - built by js/digi.js -->
+<div class="page-content" id="page-digi"></div>
 <div class="page-content" id="page-log">
   <div class="page-col" style="max-width:100%;">
 
@@ -1182,16 +1152,16 @@
         <span data-i18n="tab_log">LOG QSO</span>
         <span id="log-count" style="font-size:10px;color:var(--dim);">0 QSO</span>
         <div style="margin-left:auto;display:flex;gap:6px;flex-wrap:wrap;">
-          <button class="save-btn" style="padding:5px 14px;" onclick="QSOLog.openNew()" data-i18n="log_new_qso_btn">+ NOWE QSO</button>
-          <button class="save-btn" style="padding:5px 14px;" onclick="QSOLog.exportADI()">EXPORT ADIF</button>
-          <button class="save-btn" style="padding:5px 14px;" onclick="QSOLog.exportCSV()">EXPORT CSV</button>
-          <button class="save-btn" style="padding:5px 14px;" onclick="QSOStats.open()" data-i18n="stats_btn">STATYSTYKI</button>
-          <label class="save-btn" style="padding:5px 14px;cursor:pointer;text-align:center;display:block;" data-i18n-title="log_import_title" title="Importuj QSO z pliku ADIF (.adi/.adif)">
+          <button class="save-btn" style="width:auto;font-size:11px;padding:4px 14px;" onclick="QSOLog.openNew()" data-i18n="log_new_qso_btn">+ NOWE QSO</button>
+          <button class="save-btn" style="width:auto;font-size:11px;padding:4px 14px;" onclick="QSOStats.open()" data-i18n="stats_btn">STATYSTYKI</button>
+          <button class="save-btn" style="width:auto;font-size:11px;padding:4px 14px;" onclick="QSOLog.exportADI()">EXPORT ADIF</button>
+          <button class="save-btn" style="width:auto;font-size:11px;padding:4px 14px;" onclick="QSOLog.exportCSV()">EXPORT CSV</button>
+          <label class="save-btn" style="width:auto;font-size:11px;padding:4px 14px;cursor:pointer;text-align:center;display:block;" data-i18n-title="log_import_title" title="Importuj QSO z pliku ADIF (.adi/.adif)">
             IMPORT ADIF
             <input type="file" accept=".adi,.adif" style="display:none;" onchange="QSOLog.importADIF(this)">
           </label>
-          <button class="save-btn" style="padding:5px 14px;background:rgba(var(--red-rgb),0.1);border-color:rgba(var(--red-rgb),0.3);color:var(--red);" onclick="QSOLog.deleteSelected()" data-i18n="log_delete_selected_btn">USUŃ ZAZNACZONE</button>
-          <button class="save-btn" style="padding:5px 14px;background:rgba(var(--red-rgb),0.15);border-color:var(--red);color:var(--red);font-weight:bold;" onclick="QSOLog.deleteAll()" data-i18n="log_delete_all_btn">⚠ KASUJ CAŁY LOG</button>
+          <button class="save-btn" style="width:auto;font-size:11px;padding:4px 14px;background:rgba(var(--red-rgb),0.1);border-color:rgba(var(--red-rgb),0.3);color:var(--red);" onclick="QSOLog.deleteSelected()" data-i18n="log_delete_selected_btn">USUŃ ZAZNACZONE</button>
+          <button class="save-btn" style="width:auto;font-size:11px;padding:4px 14px;background:rgba(var(--red-rgb),0.15);border-color:var(--red);color:var(--red);font-weight:bold;" onclick="QSOLog.deleteAll()" data-i18n="log_delete_all_btn">⚠ KASUJ CAŁY LOG</button>
         </div>
       </div>
 
@@ -1202,6 +1172,14 @@
           <label style="font-family:var(--mono);font-size:10px;color:var(--amber);" data-i18n="log_filter_user_lbl">UŻYTKOWNIK</label>
           <select id="log-filter-user" style="font-family:var(--mono);font-size:11px;padding:4px 8px;background:var(--panel2);border:1px solid var(--amber);border-radius:3px;color:var(--text);">
             <option value="" data-i18n="log_filter_all_users">Wszyscy</option>
+          </select>
+        </div>
+        <div style="display:flex;flex-direction:column;gap:3px;">
+          <label style="font-family:var(--mono);font-size:10px;color:var(--dim);" data-i18n="log_which_lbl">LOG</label>
+          <select id="log-filter-log" onchange="QSOLog.pickLog()" style="font-family:var(--mono);font-size:11px;padding:4px 8px;max-width:230px;background:var(--panel2);border:1px solid var(--border2);border-radius:3px;color:var(--text);">
+            <option value="normal" data-i18n="log_which_normal">Zwykły log</option>
+            <option value="contest" data-i18n="log_which_contest">Zawody</option>
+            <option value="all" data-i18n="log_which_all">Wszystko</option>
           </select>
         </div>
         <div style="display:flex;flex-direction:column;gap:3px;">
@@ -1233,7 +1211,7 @@
           <select id="log-filter-mode" style="font-family:var(--mono);font-size:11px;padding:4px 8px;background:var(--panel2);border:1px solid var(--border2);border-radius:3px;color:var(--text);">
             <option value="" data-i18n="log_filter_all">Wszystkie</option>
             <option>SSB</option><option>CW</option><option>FT8</option><option>FT4</option>
-            <option>AM</option><option>FM</option><option>RTTY</option><option>PSK31</option>
+            <option>AM</option><option>FM</option><option>RTTY</option><option>PSK31</option><option>PSK63</option><option>PSK125</option><option>JTTY</option>
           </select>
         </div>
         <div style="display:flex;gap:6px;align-items:flex-end;">
@@ -1244,6 +1222,7 @@
 
       <!-- TABELA QSO -->
       <div style="overflow-x:auto;">
+        <div id="log-ct" style="display:none;"></div>
         <table id="log-table" style="width:100%;border-collapse:collapse;font-family:var(--mono);font-size:12px;">
           <thead>
             <tr style="background:var(--panel2);border-bottom:1px solid var(--border);">
@@ -1325,7 +1304,7 @@
       <div class="sg" style="min-width:0;"><label data-i18n="log_field_mode_lbl">TRYB *</label>
         <select id="qso-mode" style="width:100%;min-width:0;box-sizing:border-box;font-family:var(--mono);font-size:12px;">
           <option>SSB</option><option>CW</option><option>FT8</option><option>FT4</option>
-          <option>AM</option><option>FM</option><option>RTTY</option><option>PSK31</option>
+          <option>AM</option><option>FM</option><option>RTTY</option><option>PSK31</option><option>PSK63</option><option>PSK125</option><option>JTTY</option>
         </select>
       </div>
       <div class="sg" style="min-width:0;"><label>FREQ MHz</label><input type="text" id="qso-freq" placeholder="14.215" style="width:100%;min-width:0;box-sizing:border-box;font-family:var(--mono);font-size:12px;"></div>
@@ -1629,7 +1608,7 @@
     <div class="box" id="audio-manual-config" style="display:none;">
       <div class="box-header" data-i18n="cfg_manual_cards_hdr">⚙ KARTY DŹWIĘKOWE — RĘCZNIE (tryb ekspert)</div>
       <div data-i18n="cfg_manual_cards_warn" style="padding:6px 12px;font-family:var(--mono);font-size:10px;color:var(--amber);border-bottom:1px solid var(--border);">
-        ⚠ Zwykle nie potrzebujesz tego dotykać. Używaj gdy auto-detekcja nie znajduje karty lub masz kilka radi.
+        ⚠ Zwykle nie potrzebujesz tego dotykać. Używaj gdy auto-detekcja nie znajduje karty lub masz kilka radiów.
       </div>
       <div class="settings-inner">
         <div class="sg"><label data-i18n="cfg_card_rx_lbl">Karta RX (radio → serwer)</label>
@@ -1661,6 +1640,7 @@
               oninput="document.getElementById('cfg-tx-volume-val').textContent=this.value+'x'">
             <span id="cfg-tx-volume-val" style="width:35px;font-size:11px">4x</span>
           </div>
+          <span id="cfg-tx-volume-band" style="font-size:10px;color:var(--dim);"></span>
         </div>
         <div class="sg" style="grid-column:1/-1;"><label><span data-i18n="cfg_gain_mode_ssb_lbl">Tryb wzmocnienia mikrofonu SSB</span>
           <span style="color:var(--dim);font-size:9px;" data-i18n="cfg_gain_mode_ssb_sublabel">(globalne, dotyczy wszystkich operatorów — wybierz jedno z dwóch)</span></label>
@@ -2161,7 +2141,7 @@
           <span id="tn-status-dot" style="width:10px;height:10px;border-radius:50%;background:var(--dim);display:inline-block;"></span>
           <span data-i18n="in_status_hdr">STATUS DOSTĘPU ZDALNEGO</span>
         </span>
-        <span id="tn-status-badge" style="font-family:var(--mono);font-size:11px;color:var(--dim);">○ WYŁĄCZONY</span>
+        <span id="tn-status-badge" style="font-family:var(--mono);font-size:11px;color:var(--dim);" data-i18n="ui_badge_off">○ WYŁĄCZONY</span>
       </div>
       <div class="box-body">
         <!-- Adres publiczny (do udostępniania operatorom) -->
@@ -2203,10 +2183,7 @@
         <input type="hidden" id="tn-mode" value="off">
 
         <!-- Wszystkie 6 trybow na wierzchu, plaska siatka. POPRAWKA: reszta byla
-             schowana w zwinietym <details>"TRYBY ZAAWANSOWANE" - user (admin)
-             sam mial problem ze znalezieniem trybow spoza pierwszej trojki
-             ("wyciagnij je na zewnatrz bo sam mialem problem z ich
-             znalezieniem"), wiec wszystkie sa teraz od razu widoczne. -->
+             schowana w zwinietym <details>"TRYBY ZAAWANSOWANE" i trudno bylo ja znalezc, wiec wszystkie sa teraz od razu widoczne. -->
         <div style="display:grid;grid-template-columns:1fr 1fr 1fr;gap:8px;">
 
           <button class="tn-mode-btn" data-mode="off" onclick="Tunnel.modeChanged('off')"
@@ -2393,7 +2370,7 @@
     <div class="box" style="flex-shrink:0;">
       <div style="padding:6px 10px;display:flex;flex-wrap:wrap;align-items:center;gap:8px;">
         <span style="font-family:var(--mono);font-size:11px;font-weight:600;letter-spacing:1px;" data-i18n="dx_hdr">📡 DX CLUSTER</span>
-        <span id="dx-status-badge" style="font-family:var(--mono);font-size:9px;padding:2px 6px;border-radius:3px;background:var(--panel3);color:var(--dim);">○ ROZŁĄCZONY</span>
+        <span id="dx-status-badge" style="font-family:var(--mono);font-size:9px;padding:2px 6px;border-radius:3px;background:var(--panel3);color:var(--dim);" data-i18n="ui_badge_disc">○ ROZŁĄCZONY</span>
 
         <span style="width:1px;height:16px;background:var(--border);margin:0 4px;"></span>
 
@@ -2859,7 +2836,7 @@
         style="font-family:var(--mono);font-size:10px;padding:6px 14px;background:var(--panel3);
                border:1px solid var(--border);color:var(--dim);border-radius:3px;cursor:pointer;
                letter-spacing:1px;">ANULUJ</button>
-      <button id="dx-spot-send-btn" onclick="DXCluster.sendSpot()"
+      <button id="dx-spot-send-btn" data-i18n="dx_send_spot_modal_btn" onclick="DXCluster.sendSpot()"
         style="font-family:var(--mono);font-size:10px;padding:6px 16px;background:rgba(var(--green-rgb),0.12);
                border:1px solid var(--green2);color:var(--green);border-radius:3px;cursor:pointer;
                letter-spacing:1px;font-weight:600;">📤 WYŚLIJ SPOT</button>
@@ -2993,62 +2970,62 @@
     }
   } catch (e) { /* fall through to i18n.js's own 'pl' default */ }
 </script>
-<script src="js/i18n.js?v=202612280000"></script>
-<script src="js/srvmsg.js?v=202612280200"></script>
-<script src="js/theme.js?v=202610161000"></script>
-<script src="js/auth.js?v=202610181800"></script>
-<script src="js/state.js?v=202606180504"></script>
-<script src="js/ws.js?v=202612280000"></script>
-<script src="js/radiofunctions.js?v=202609040002"></script>
-<script src="js/ui.js?v=202612280000"></script>
-<script src="js/voicekeyer.js?v=202611150400"></script>
-<script src="js/advradio.js?v=202610181650"></script>
-<script src="js/radiolock.js?v=202611141600"></script>
-<script src="js/serial_ports.js?v=202609020001"></script>
-<script src="js/settings.js?v=202611150500"></script>
-<script src="js/tx_eq.js?v=202608210003"></script>
-<script src="js/cw_sidetone.js?v=202608210001"></script>
-<script src="js/relay_ui.js?v=202610162130"></script>
-<script src="js/dxcluster.js?v=202612270000"></script>
-<script src="js/audio_autodetect.js?v=202610162130"></script>
-<script src="js/com_bridge.js?v=202608180001"></script>
-<script src="js/rotator.js?v=202610180003"></script>
-<script src="js/rotormini.js?v=202610161030"></script>
-<script src="js/admin.js?v=202610181800"></script>
-<script src="js/admin_status.js?v=202612280000"></script>
-<script src="js/profile_audio.js?v=202608243200"></script>
-<script src="js/relay_admin.js?v=202610162130"></script>
-<script src="js/tunnel.js?v=202610162130"></script>
-<script src="js/dxcc.js?v=202610202000"></script>
-<script src="js/cty_data.js?v=202612280100"></script>
-<script src="js/newones.js?v=202612270000"></script>
-<script src="js/stats.js?v=202612280100"></script>
-<script src="js/grid_math.js?v=202607030001"></script>
-<script src="js/beamheading.js?v=202610202000"></script>
-<script src="js/wsjtx.js?v=202612270000"></script>
-<script src="js/wf_palettes.js?v=202611141800"></script>
-<script src="js/wsjtx_scope.js?v=20261210b"></script>
-<script src="js/chat.js?v=202609030004"></script>
-<script src="js/vfo.js?v=202611150000"></script>
-<script src="js/waterfall.js?v=202611150500"></script>
+<script src="js/i18n.js?v=202612291800"></script>
+<script src="js/srvmsg.js?v=202612291800"></script>
+<script src="js/theme.js?v=202612291800"></script>
+<script src="js/auth.js?v=202612291800"></script>
+<script src="js/state.js?v=202612291800"></script>
+<script src="js/ws.js?v=202612291800"></script>
+<script src="js/radiofunctions.js?v=202612291800"></script>
+<script src="js/ui.js?v=202612291800"></script>
+<script src="js/voicekeyer.js?v=202612291800"></script>
+<script src="js/advradio.js?v=202612291800"></script>
+<script src="js/radiolock.js?v=202612291800"></script>
+<script src="js/serial_ports.js?v=202612291800"></script>
+<script src="js/settings.js?v=202612291800"></script>
+<script src="js/tx_eq.js?v=202612291800"></script>
+<script src="js/cw_sidetone.js?v=202612291800"></script>
+<script src="js/relay_ui.js?v=202612291800"></script>
+<script src="js/dxcluster.js?v=202612291800"></script>
+<script src="js/audio_autodetect.js?v=202612291800"></script>
+<script src="js/com_bridge.js?v=202612291800"></script>
+<script src="js/rotator.js?v=202612291800"></script>
+<script src="js/rotormini.js?v=202612291800"></script>
+<script src="js/admin.js?v=202612291800"></script>
+<script src="js/admin_status.js?v=202612291800"></script>
+<script src="js/profile_audio.js?v=202612291800"></script>
+<script src="js/relay_admin.js?v=202612291800"></script>
+<script src="js/tunnel.js?v=202612291800"></script>
+<script src="js/dxcc.js?v=202612291800"></script>
+<script src="js/cty_data.js?v=202612291800"></script>
+<script src="js/newones.js?v=202612291800"></script>
+<script src="js/stats.js?v=202612291800"></script>
+<script src="js/grid_math.js?v=202612291800"></script>
+<script src="js/beamheading.js?v=202612291800"></script>
+<script src="js/wsjtx.js?v=202612291800"></script>
+<script src="js/wf_palettes.js?v=202612291800"></script>
+<script src="js/wsjtx_scope.js?v=202612291800"></script>
+<script src="js/chat.js?v=202612291800"></script>
+<script src="js/vfo.js?v=202612291800"></script>
+<script src="js/waterfall.js?v=202612291800"></script>
 <div class="modal-overlay" id="cw-edit-modal" onclick="if(event.target===this)CW.closeEdit()" style="display:none;">
   <div class="modal-box" style="min-width:280px;max-width:360px;">
-    <div class="modal-header"><span id="cw-edit-title">MAKRO CW</span><button class="modal-close" onclick="CW.closeEdit()">✕</button></div>
+    <div class="modal-header"><span id="cw-edit-title" data-i18n="cw_ed_title">MAKRO CW</span><button class="modal-close" onclick="CW.closeEdit()">✕</button></div>
     <div class="modal-body" style="display:flex;flex-direction:column;gap:10px;padding:16px;">
       <input type="hidden" id="cw-edit-id">
       <div>
-        <label style="font-family:var(--mono);font-size:10px;color:var(--dim);display:block;margin-bottom:4px;">ETYKIETA</label>
+        <label style="font-family:var(--mono);font-size:10px;color:var(--dim);display:block;margin-bottom:4px;" data-i18n="cw_ed_label">ETYKIETA</label>
         <input type="text" id="cw-edit-label" placeholder="np. CQ, RST, 73..." maxlength="12"
           style="width:100%;font-family:var(--mono);font-size:12px;background:var(--input-bg,#0a0a0a);border:1px solid var(--border);color:var(--fg);padding:6px 8px;border-radius:3px;">
       </div>
       <div>
-        <label style="font-family:var(--mono);font-size:10px;color:var(--dim);display:block;margin-bottom:4px;">TEKST CW</label>
+        <label style="font-family:var(--mono);font-size:10px;color:var(--dim);display:block;margin-bottom:4px;" data-i18n="cw_ed_text">TEKST CW</label>
         <input type="text" id="cw-edit-text" style="width:100%;font-family:var(--mono);font-size:13px;text-transform:uppercase;background:var(--input-bg,#0a0a0a);border:1px solid var(--border);color:var(--fg);padding:6px 8px;border-radius:3px;"
           onkeydown="if(event.key==='Enter')CW.saveEditMacro()">
       </div>
       <div style="display:flex;gap:8px;justify-content:flex-end;">
-        <button class="save-btn" onclick="CW.saveEditMacro()">ZAPISZ</button>
-        <button class="save-btn" style="background:transparent;border-color:var(--border);" onclick="CW.closeEdit()">ANULUJ</button>
+        <button class="save-btn" onclick="CW.saveEditMacro()" data-i18n="settings_save_btn">ZAPISZ</button>
+        <button class="save-btn" style="background:transparent;border-color:var(--border);" onclick="CW.closeEdit()" data-i18n="ui_cancel">ANULUJ</button>
       </div>
     </div>
   </div>
@@ -3076,7 +3053,7 @@
         onkeydown="if(event.key==='Enter')UI._textPromptSubmit(); if(event.key==='Escape')UI._textPromptCancel();">
       <div style="display:flex;gap:8px;justify-content:flex-end;">
         <button class="save-btn" style="width:auto;" onclick="UI._textPromptSubmit()">OK</button>
-        <button class="save-btn" style="width:auto;background:transparent;border-color:var(--border);" onclick="UI._textPromptCancel()">ANULUJ</button>
+        <button class="save-btn" style="width:auto;background:transparent;border-color:var(--border);" onclick="UI._textPromptCancel()" data-i18n="ui_cancel">ANULUJ</button>
       </div>
     </div>
   </div>
@@ -3100,11 +3077,13 @@
   </div>
 </div>
 
-<script src="js/cw.js?v=202611150300"></script>
-<script src="js/cloudlog.js?v=202608170001"></script>
-<script src="js/hamlib_ui.js?v=202608170001"></script>
-<script src="js/callbook.js?v=202608170001"></script>
-<script src="js/qsolog.js?v=202612270000"></script>
+<script src="js/cw.js?v=202612291800"></script>
+<script src="js/cloudlog.js?v=202612291800"></script>
+<script src="js/hamlib_ui.js?v=202612291800"></script>
+<script src="js/callbook.js?v=202612291800"></script>
+<script src="js/qsolog.js?v=202612291800"></script>
+<script src="js/contest.js?v=202612291800"></script>
+<script src="js/digi.js?v=202612291800"></script>
 
 <script>
 // ── HamlibUI — panel wirtualnych radii (rigctld emulator) ────────────────────
@@ -3134,7 +3113,7 @@ window.HamlibUI = {
     const el = document.getElementById('hamlib-slots');
     if (!el) return;
     if (!this._data.length) {
-      el.innerHTML = '<div style="font-family:var(--mono);font-size:10px;color:var(--dim);">Brak danych</div>';
+      el.innerHTML = '<div style="font-family:var(--mono);font-size:10px;color:var(--dim);">' + I18n.t('ui_no_data') + '</div>';
       return;
     }
     el.innerHTML = this._data.map((s, i) => `
@@ -3149,14 +3128,14 @@ window.HamlibUI = {
           ${s.clients > 0
             ? `<span style="font-family:var(--mono);font-size:9px;color:var(--amber);
                 background:rgba(var(--amber-rgb),0.1);padding:1px 6px;border-radius:10px;">
-                ${s.clients} klient${s.clients > 1 ? 'ów' : ''} połączony</span>`
+                ${I18n.t(s.clients > 1 ? 'ui_clients_n' : 'ui_clients_1').replace('{n}', s.clients)}</span>`
             : ''}
           <span style="flex:1"></span>
           <label style="display:flex;align-items:center;gap:6px;cursor:pointer;">
             <input type="checkbox" id="hamlib-enabled-${i}"
               ${s.enabled ? 'checked' : ''}
               style="width:14px;height:14px;accent-color:var(--green);cursor:pointer;">
-            <span style="font-family:var(--mono);font-size:10px;color:var(--dim);">Włączone</span>
+            <span style="font-family:var(--mono);font-size:10px;color:var(--dim);">${I18n.t('ui_enabled')}</span>
           </label>
         </div>
         <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;">
@@ -3204,7 +3183,7 @@ window.HamlibUI = {
       });
       const d = await r.json();
       if (msg) {
-        msg.textContent = d.message || (d.ok ? '✓ Zapisano' : '✗ Błąd');
+        msg.textContent = d.message || (d.ok ? I18n.t('ui_saved') : '✗ ' + I18n.t('profile_error_fallback'));
         msg.style.color = d.ok ? 'var(--green)' : 'var(--red)';
       }
       if (d.ok) {
@@ -3212,7 +3191,7 @@ window.HamlibUI = {
         this._render();
       }
     } catch(e) {
-      if (msg) { msg.textContent='✗ Błąd: '+e.message; msg.style.color='var(--red)'; }
+      if (msg) { msg.textContent='✗ '+I18n.t('profile_error_fallback')+': '+e.message; msg.style.color='var(--red)'; }
     }
   },
 };
@@ -3302,7 +3281,7 @@ window.AdminBands = {
         if (window.AppState) window.AppState.enabledBands = enabledBands;
         window.UI?.buildBandGrid?.();
       }
-    } catch(e) { window.UI?.showToast('✗ Błąd zapisu pasm', 'error'); }
+    } catch(e) { window.UI?.showToast(I18n.t('ui_err_bands'), 'error'); }
   },
 
   async _loadModes() {
@@ -3362,10 +3341,10 @@ window.AdminBands = {
           style="flex:1;font-family:var(--mono);font-size:10px;
           background:var(--panel2);border:1px solid var(--border);
           color:var(--text);border-radius:3px;padding:3px 5px;">
-          <option value="">— brak —</option>
-          <option value="1" ${val==='1'?'selected':''}>FIL1 (szeroki)</option>
-          <option value="2" ${val==='2'?'selected':''}>FIL2 (średni)</option>
-          <option value="3" ${val==='3'?'selected':''}>FIL3 (wąski)</option>
+          <option value="">${I18n.t('ui_flt_none')}</option>
+          <option value="1" ${val==='1'?'selected':''}>FIL1 (${I18n.t('ui_flt_wide')})</option>
+          <option value="2" ${val==='2'?'selected':''}>FIL2 (${I18n.t('ui_flt_mid')})</option>
+          <option value="3" ${val==='3'?'selected':''}>FIL3 (${I18n.t('ui_flt_nar')})</option>
         </select>
       </div>`;
     }).join('');
@@ -3394,7 +3373,7 @@ window.AdminBands = {
         }
         window.UI?.buildModeGrid?.();
       }
-    } catch(e) { window.UI?.showToast('✗ Błąd zapisu trybów', 'error'); }
+    } catch(e) { window.UI?.showToast(I18n.t('ui_err_modes'), 'error'); }
   },
 };
 
@@ -3463,8 +3442,7 @@ window.AdminSmtp = {
 
 // ── AdminUpdate — status/ustawienia sprawdzania nowej wersji na GitHub ──────
 // Backend (self._run_update_check, /api/update/config, /api/update/check)
-// istniał juz od dawna, ale nigdy nie mial frontu - stad "mam ustawiony
-// mail, a i tak nic nie przychodzi": updateEmail (osobny flag od samego
+// istniał juz od dawna, ale nigdy nie mial frontu - stad brak maili mimo ustawionego SMTP: updateEmail (osobny flag od samego
 // SMTP) byl domyslnie wylaczony i nie bylo jak go wlaczyc, a _update_info
 // nigdzie sie nie wyswietlal.
 // Two-factor login (PROFILE) - see webapp /api/auth/2fa*.
@@ -3498,7 +3476,7 @@ window.TwoFA = {
     const pw = document.getElementById('tfa-pw').value;
     if (!pw) { this._msg(I18n.t('profile_2fa_need_pw'), true); return; }
     const {ok, d} = await this._post(method === 'totp' ? 'setup-totp' : 'setup-email', {password: pw});
-    if (!ok) { this._msg(d.error || 'Błąd', true); return; }
+    if (!ok) { this._msg(d.error || I18n.t('profile_error_fallback'), true); return; }
     document.getElementById('tfa-setup').style.display = '';
     document.getElementById('tfa-recovery').style.display = 'none';
     const sec = document.getElementById('tfa-secret');
@@ -3518,7 +3496,7 @@ window.TwoFA = {
   },
   async enable() {
     const {ok, d} = await this._post('enable', {code: document.getElementById('tfa-code').value.trim()});
-    if (!ok) { this._msg(d.error || 'Błąd', true); return; }
+    if (!ok) { this._msg(d.error || I18n.t('profile_error_fallback'), true); return; }
     document.getElementById('tfa-setup').style.display = 'none';
     const rec = document.getElementById('tfa-recovery');
     rec.style.display = '';
@@ -3539,7 +3517,7 @@ window.TwoFA = {
     const pw = document.getElementById('tfa-pw').value;
     if (!pw) { this._msg(I18n.t('profile_2fa_need_pw'), true); return; }
     const {ok, d} = await this._post('disable', {password: pw});
-    if (!ok) { this._msg(d.error || 'Błąd', true); return; }
+    if (!ok) { this._msg(d.error || I18n.t('profile_error_fallback'), true); return; }
     document.getElementById('tfa-pw').value = '';
     document.getElementById('tfa-recovery').style.display = 'none';
     this._msg(I18n.t('profile_2fa_disabled'));
@@ -3549,7 +3527,7 @@ window.TwoFA = {
     const pw = document.getElementById('tfa-pw').value;
     if (!pw) { this._msg(I18n.t('profile_2fa_need_pw'), true); return; }
     const {ok, d} = await this._post('logout-all', {password: pw});
-    if (!ok) { this._msg(d.error || 'Błąd', true); return; }
+    if (!ok) { this._msg(d.error || I18n.t('profile_error_fallback'), true); return; }
     localStorage.removeItem('token'); sessionStorage.removeItem('ham_token');
     location.replace('/login.html');
   },
@@ -3704,9 +3682,7 @@ window.AdminUpdate = {
       statusEl.textContent = I18n.t('adm_update_current_ok');
       statusEl.style.color = 'var(--green)';
     }
-    // FIX (reported live 2026-08-26: "widze ze jest nowa wersja ale zaden
-    // mail nie przyszedl" - the admin had no way to see WHY, only a
-    // server-console print). email_diag comes straight from the backend's
+    // FIX. email_diag comes straight from the backend's
     // LAST actual send attempt (or non-attempt) - show it whenever present,
     // regardless of whether it was success or failure, so this box is
     // never silently wrong again.
@@ -3871,8 +3847,7 @@ async function saveProfile(prefix = 'profile') {
         if (window.CurrentUser) window.CurrentUser.callsign = data.callsign;
         if (window.AppState)    window.AppState.callsign    = data.callsign;
       }
-      // FIX (2026-09-03, live report: "widze usera na FT8 ale inny grid
-      // w makro a inny sie nadaje"): this block updated the cached
+      // FIX: this block updated the cached
       // CurrentUser.callsign above but never .locator - so an operator
       // changing their own grid here left the FT8 macro PREVIEW
       // (wsjtx.js's _myGrid, cached at page load) stale until a full
@@ -3930,16 +3905,16 @@ async function changeOwnPassword() {
   const old = document.getElementById('old-pwd')?.value;
   const n1  = document.getElementById('new-pwd')?.value;
   const n2  = document.getElementById('new-pwd2')?.value;
-  if (!old || !n1) { UI.showToast('Wypełnij wszystkie pola', 'error'); return; }
-  if (n1 !== n2)   { UI.showToast('Nowe hasła nie są identyczne', 'error'); return; }
-  if (n1.length < 8) { UI.showToast('Min. 8 znaków', 'error'); return; }
+  if (!old || !n1) { UI.showToast(I18n.t('profile_fill_fields'), 'error'); return; }
+  if (n1 !== n2)   { UI.showToast(I18n.t('profile_pwd_mismatch'), 'error'); return; }
+  if (n1.length < 8) { UI.showToast(I18n.t('profile_pwd_min_len'), 'error'); return; }
   const r = await fetch('/api/auth/change-password', {
     method: 'POST', headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ old_password: old, new_password: n1 }),
   });
   const res = await r.json();
-  if (res.ok) { UI.showToast('✓ Hasło zmienione — zaloguj się ponownie'); setTimeout(() => Auth.logout(), 2000); }
-  else UI.showToast('✗ ' + (res.error || 'Błąd'), 'error');
+  if (res.ok) { UI.showToast(I18n.t('ui_pwd_relogin')); setTimeout(() => Auth.logout(), 2000); }
+  else UI.showToast('✗ ' + (res.error || I18n.t('profile_error_fallback')), 'error');
 }
 
 // ── Debounce dla tunelu ───────────────────────────────────────────────────────
@@ -3974,17 +3949,14 @@ function debounceSave() {
   const REF_H = 1080;
   // MIN_SCALE history: a 0.75 floor was added 2026-09-03 so baseline
   // 8-11px labels wouldn't shrink past ~5-6 physical px on a narrow
-  // window - but that traded away the thing users actually wanted more:
-  // live report 2026-10-15 ("resize tez nie dziala, po zmniejszeniu
-  // przegladarka dostaje paski do przesuwania a powinno sie zawsze
-  // miescic w oknie") confirmed the floor is what was causing the
+  // window - but the floor was what caused the
   // horizontal scrollbar/"sliding" feel on a shrunk window - below
   // 1080px wide, scale stopped shrinking and the page started
   // overflowing sideways instead. Dropped to 0.2 - low enough to never
   // actually engage on any real window size, kept only as a last-resort
   // guard against scale hitting 0 (undrawable) on a pathological vw.
   // Shrinking all the way down with the window, text size and all, is
-  // the explicitly requested behavior now, not a fallback to avoid.
+  // the intended behavior, not a fallback to avoid.
   const MIN_SCALE = 0.2;
   const el = document.getElementById('app-scale');
   if (!el) return;
@@ -3997,7 +3969,7 @@ function debounceSave() {
     // Pozostale zakladki (USTAWIENIA, LOG, itp.) scrolluja sie normalnie,
     // jak dotychczas.
     const isRadio = !!document.getElementById('page-radio')?.classList.contains('active');
-    const isWsjtx = !!document.getElementById('page-wsjtx')?.classList.contains('active');
+    const isWsjtx = ['page-wsjtx', 'page-digi'].some(id => document.getElementById(id)?.classList.contains('active'));
 
     if (isRadio || isWsjtx) {
       document.documentElement.style.overflow = 'hidden';
@@ -4009,8 +3981,7 @@ function debounceSave() {
 
     // clientWidth (nie innerWidth) — wylacza szerokosc pionowego scrollbara
     // z obliczenia.
-    // FIX (2026-10-16, live report: "prawy panel w zakladce RADIO nie jest
-    // spasowany z przegladarka, za nim jest puste miejsce"): RADIO used to
+    // FIX: RADIO used to
     // get its own scale formula here - min(scaleW, scaleH) - to keep the
     // waterfall from looking squished-tall on 16:9 monitors. But browser
     // chrome (tabs/address bar) always eats into innerHeight without
@@ -4082,8 +4053,7 @@ function debounceSave() {
 
 </div><!-- /app-scale -->
 
-<!-- TOAST — DELIBERATELY outside #app-scale (2026-10-18, live report:
-     "jak zjade oknem na dol to toastu nie zobaczysz"). #app-scale has
+<!-- TOAST — DELIBERATELY outside #app-scale. #app-scale has
      transform:scale() applied (see updateScale() above) - CSS spec: any
      ancestor with `transform` set becomes the containing block for its
      fixed-position descendants, so .toast's `position:fixed` was anchored
@@ -4171,6 +4141,7 @@ async function _audioDeviceRefresh() {
   }
 }
 
+let _txVolLoaded = null;
 async function _audioDeviceLoad() {
   console.log('[audio-cfg] _audioDeviceLoad() start');
   // Załaduj listę kart najpierw
@@ -4195,9 +4166,11 @@ async function _audioDeviceLoad() {
     const tv = document.getElementById('cfg-tx-volume');
     const tvVal = document.getElementById('cfg-tx-volume-val');
     if (tv && typeof d.txVolume === 'number') {
-      tv.value = d.txVolume;
+      tv.value = _txVolLoaded = d.txVolume;
       if (tvVal) tvVal.textContent = d.txVolume + 'x';
     }
+    const tvBand = Object.entries(d.txVolumeBand || {}).map(([b, v]) => `${b} ${v}x`).join(', ');
+    document.getElementById('cfg-tx-volume-band').textContent = tvBand ? I18n.t('cfg_txvol_bands').replace('{list}', tvBand) : '';
     const tvSsb = document.getElementById('cfg-tx-volume-ssb');
     const tvSsbVal = document.getElementById('cfg-tx-volume-ssb-val');
     if (tvSsb && typeof d.txVolumeSsb === 'number') {
@@ -4247,7 +4220,7 @@ async function _audioDeviceSave() {
     });
     const d = await r.json();
     if (st) st.textContent = d.ok ? I18n.t('cfg_saved_applied') : '✗ ' + d.error;
-    if (d.ok) UI.showToast(I18n.t('cfg_toast_audio_saved'));
+    if (d.ok) { UI.showToast(I18n.t('cfg_toast_audio_saved')); if (tv !== _txVolLoaded) document.getElementById('cfg-tx-volume-band').textContent = ''; _txVolLoaded = tv; }
   } catch(e) {
     if (st) st.textContent = '✗ ' + e.message;
   }
@@ -4316,7 +4289,7 @@ document.addEventListener('DOMContentLoaded', () => {
        nia i osiada w oknie glownym, gdy konsensus ja potwierdzi. -->
   <div style="display:flex;align-items:center;gap:6px;padding:4px 10px;
        border-top:1px solid #1a1a1a;background:#0a0a0a;">
-    <span style="font-size:9px;color:#444;letter-spacing:1px;flex-shrink:0;">NA ŻYWO</span>
+    <span style="font-size:9px;color:#444;letter-spacing:1px;flex-shrink:0;" data-i18n="ui_live">NA ŻYWO</span>
     <span id="deepcw-preview" style="font-size:12px;color:#888;font-style:italic;
           letter-spacing:.5px;white-space:nowrap;overflow:hidden;
           text-overflow:ellipsis;flex:1;min-width:0;"></span>
@@ -4326,7 +4299,19 @@ document.addEventListener('DOMContentLoaded', () => {
        border-top:1px solid #1a1a1a;">Kliknij START zeby zaczac dekodowanie</div>
 </div>
 
-<script src="js/deepcw.js?v=202608130001"></script>
+<script src="js/deepcw.js?v=202612291800"></script>
 
 </body>
 </html>
+
+
+
+
+
+
+
+
+
+
+
+

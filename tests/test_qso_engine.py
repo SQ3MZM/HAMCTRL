@@ -3,7 +3,7 @@
 test_qso_engine.py — Zestaw testow maszyny stanow QSO (HAMCTRL).
 
 Uruchomienie:
-    python3 test_qso_engine.py
+    python tests/test_qso_engine.py
 
 Cel: zlapac REGRESJE w logice QSO PRZED wgraniem na produkcje. Kazda naprawa
 z sesji ma tu swoj test — jesli ktos przypadkiem cofnie poprawke, test to
@@ -21,19 +21,20 @@ Pokrycie:
 
 Zwraca exit code 0 gdy wszystko OK, 1 gdy sa bledy (do CI/skryptow).
 """
+import _root
 import sys
 import os
 import time
 import importlib.util
 
 # ── Zaladuj qso_engine.py jako modul ────────────────────────────────────────
-# Szukamy qso_engine.py OBOK tego pliku (nie w katalogu biezacym), zeby test
+# Szukamy qso_engine.py w katalogu glownym projektu (nie w biezacym), zeby test
 # dzialal niezaleznie skad go uruchomisz (np. z pulpitu, nie tylko z D:\HAMCTRL).
-_here = os.path.dirname(os.path.abspath(__file__))
+_here = _root.ROOT
 _engine_path = os.path.join(_here, "qso_engine.py")
 if not os.path.exists(_engine_path):
-    print(f"BLAD: nie znaleziono qso_engine.py obok testu ({_engine_path}).")
-    print("Umiesc test_qso_engine.py w tym samym katalogu co qso_engine.py.")
+    print(f"BLAD: nie znaleziono qso_engine.py ({_engine_path}).")
+    print("Test musi lezec w katalogu tests/ projektu.")
     sys.exit(2)
 _spec = importlib.util.spec_from_file_location("qso_engine", _engine_path)
 _qe = importlib.util.module_from_spec(_spec)
@@ -223,7 +224,7 @@ def test_no_extending_after_done():
 
 
 def test_no_loop_after_abort_on_partner_echo():
-    section("Regresja: brak petli 73<->73 po abort_qso() (zgloszenie live 2026-08-26)")
+    section("Regresja: brak petli 73<->73 po abort_qso()")
     # Odtwarza DOKLADNIE sciezke webapp.py: po qso_complete=True webapp.py
     # woła engine.abort_qso() natychmiast (zeby zwolnic partner_call/queue
     # dla nastepnej stacji), ZANIM ewentualne echo 73 od korespondenta
@@ -291,9 +292,7 @@ def test_repeated_call():
 # ════════════════════════════════════════════════════════════════════════════
 # REGRESJA: partner powtarza w kolko (grid LUB surowy raport), nigdy nie
 # potwierdza -> automat poddaje sie po MAX_REPORT_REPEATS, nie powtarza
-# raportu w nieskonczonosc (2026-09-03). Live report: "automat nie
-# powtarzal w kolko raportu do klienta jesli powtorzylismy 3 razy i nam
-# nie potwierdzil powinien nastapic stop automatycznie". Przed poprawka
+# raportu w nieskonczonosc (2026-09-03). Przed poprawka
 # retry_count (uzywany przez CISZE - brak jakiejkolwiek odpowiedzi) resetowal
 # sie na KAZDA wiadomosc od partnera, WLACZNIE z bezuzytecznymi powtorkami
 # - wiec automat mogl powtarzac swoj raport w nieskonczonosc, dopoki partner
@@ -398,8 +397,7 @@ def test_partner_report_last_value():
 
 
 # ════════════════════════════════════════════════════════════════════════════
-# 8. BRAK KOLEJKI Call 1st (usunieta 2026-08-26, live feedback: "kolejka nie
-#    ma sensu przy 4 stacjach w kolejce nikt nie bedzie czekal 4 minut")
+# 8. BRAK KOLEJKI Call 1st (usunieta 2026-08-26 - przy kilku stacjach czekanie trwaloby minuty)
 # ════════════════════════════════════════════════════════════════════════════
 def test_no_queue_busy_caller_ignored():
     section("Brak kolejki: stacja wolajaca gdy jestesmy zajeci -> ignorowana")
@@ -570,8 +568,7 @@ def test_call1st_start_with_raw_report():
 # 2026-08-15). Wczesniej odebranie literalnego "RRR" od partnera (w
 # odroznieniu od "R+raport") wysylalo WLASNE RRR z powrotem (stan RRR_SENT)
 # i dopiero echo TEGO RRR od partnera konczylo QSO wyslaniem 73 - zbedny
-# dodatkowy cykl. Zgloszone na zywo: "automat niepotrzebnie przedluza QSO,
-# jesli dostalem RRR to wysylam 73".
+# dodatkowy cykl. Po odebraniu RRR od razu wysylamy 73.
 # ════════════════════════════════════════════════════════════════════════════
 def test_rrr_goes_straight_to_73():
     section("Regresja: odebrane RRR -> od razu 73 (bez wlasnego echo RRR)")
@@ -592,8 +589,7 @@ def test_rrr_goes_straight_to_73():
 # R+raport od partnera (potwierdzenie naszego raportu + jego wlasny) i to MY
 # decydujemy jak odpowiedziec. Wczesniej wysylalismy wlasne RRR (stan
 # RRR_SENT) i czekalismy na 73/RR73/RRR partnera, zanim w koncu koriczylismy
-# wlasnym 73 - dodatkowy cykl. Zadanie na zywo: "musimy pominac rrr zamienic
-# je od razu na rr73 skrocimy czas lacznosci".
+# wlasnym 73 - dodatkowy cykl. Teraz od razu RR73, co skraca lacznosc.
 # ════════════════════════════════════════════════════════════════════════════
 def test_r_report_goes_straight_to_rr73():
     section("Regresja: R-raport partnera -> od razu nasze RR73 (bez wlasnego RRR)")
@@ -614,8 +610,7 @@ def test_r_report_goes_straight_to_rr73():
 
 # ════════════════════════════════════════════════════════════════════════════
 # REGRESJA: partner nadaje juz do kogos innego -> porzucamy wolanie zamiast
-# slepo probowac dalej (naprawa sesji 2026-08-15). Zglaszane na zywo:
-# odpowiedzielismy na CQ, ale zanim partner nas uslyszal, zaczal QSO z inna
+# slepo probowac dalej (2026-08-15). Przypadek: odpowiedzielismy na CQ, ale zanim partner nas uslyszal, zaczal QSO z inna
 # stacja - retry mechanizm i tak dalej go wolal, mimo widocznego dowodu w
 # dekodach ze jest juz zajety.
 # ════════════════════════════════════════════════════════════════════════════
@@ -814,6 +809,44 @@ def test_pick_best_caller():
     check(best is not None, "Brakujace klucze nie wywalaja wyjatku (domyslne wartosci)")
 
 
+def test_grid_contest():
+    print("\n[Zawody: wymiana lokatorow zamiast raportow]")
+    p = parse_message("K1ABC W9XYZ R EN37")
+    check(p['r_grid'] and p['extra'] == 'EN37' and p['report'] is None, "R EN37 rozpoznane jako lokator z potwierdzeniem")
+    check(parse_message("K1ABC W9XYZ EN37")['r_grid'] is False, "Zwykly lokator bez R")
+    check(parse_message("K1ABC W9XYZ RR73")['is_rr73'], "RR73 dalej jest zakonczeniem")
+
+    # Wolamy CQ: lokator -> R lokator -> RR73 -> 73 i koniec
+    e = QsoEngine("SQ3MZM", "JO82"); e.grid_exchange = True
+    a = e.start_qso("W9XYZ", parse_message("SQ3MZM W9XYZ EN37"))
+    check(a['report_or_grid'] == 'JO82' and a['r_flag'] and not a['qso_complete'] and not a.get('needs_measured_report'),
+          "Na lokator odpowiadamy R JO82")
+    a = e.on_decode(parse_message("SQ3MZM W9XYZ EN37"))
+    check(a['report_or_grid'] == 'JO82' and a['r_flag'], "Powtorzony lokator -> powtarzamy R JO82")
+    a = e.on_decode(parse_message("SQ3MZM W9XYZ RR73"))
+    check(a['report_or_grid'] == '73' and a['qso_complete'] and e.partner_grid == 'EN37', "RR73 -> 73, QSO z lokatorem EN37")
+
+    # Odpowiadamy na CQ: lokator -> dostajemy R lokator -> RR73 i koniec
+    e = QsoEngine("SQ3MZM", "JO82"); e.grid_exchange = True
+    e.start_qso("W9XYZ")
+    a = e.next_tx_action()
+    check(a['report_or_grid'] == 'JO82' and not a['r_flag'], "Zaczynamy od samego lokatora")
+    a = e.on_decode(parse_message("SQ3MZM W9XYZ R EN37"))
+    check(a['report_or_grid'] == 'RR73' and a['qso_complete'] and e.partner_grid == 'EN37', "R EN37 -> RR73 i koniec")
+    check(e.on_decode(parse_message("SQ3MZM W9XYZ R EN37")) is None, "Echo R EN37 po zakonczeniu bez reakcji")
+
+    # Stacja spoza zawodow daje raport - zwykly przebieg
+    e = QsoEngine("SQ3MZM", "JO82"); e.grid_exchange = True
+    e.start_qso("W9XYZ")
+    a = e.on_decode(parse_message("SQ3MZM W9XYZ -12"))
+    check(a.get('needs_measured_report') and a['r_flag'], "Raport w zawodach -> R+raport")
+
+    # Bez zawodow nic sie nie zmienia
+    e = QsoEngine("SQ3MZM", "JO82")
+    a = e.start_qso("W9XYZ", parse_message("SQ3MZM W9XYZ EN37"))
+    check(a.get('needs_measured_report') and not a['r_flag'], "Poza zawodami na lokator dalej idzie raport")
+
+
 def main():
     print("╔══════════════════════════════════════════════════════╗")
     print("║  TEST SUITE — Maszyna stanow QSO (HAMCTRL)            ║")
@@ -844,6 +877,7 @@ def main():
     test_dxpedition_message_unresolved_sender_falls_back()
     test_should_retransmit_slot()
     test_pick_best_caller()
+    test_grid_contest()
 
     print("\n" + "═" * 56)
     total = _passed + _failed
@@ -861,3 +895,9 @@ def main():
 
 if __name__ == "__main__":
     sys.exit(main())
+
+
+
+
+
+

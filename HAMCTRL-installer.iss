@@ -26,7 +26,7 @@
 ; (to inny numer niz znacznik [build] BUILD-YYYY-MM-DD-... w logu startowym,
 ; ktory zmienia sie prawie na kazdy commit i sluzy do potwierdzenia ze EXE
 ; spakowal najnowszy kod - nie do publicznego wersjonowania).
-#define AppVersion "2.0.20"
+#define AppVersion "2.0.21"
 #define AppPublisher "Franek (Claude.ai) & SQ3MZM Tom"
 #define AppExeName "HAM-RADIO-CTRL.exe"
 #define AppURL "https://github.com/SQ3MZM/HAMCTRL"
@@ -98,8 +98,7 @@ Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall add rule name=""H
 ; Pythona - nie wymaga reguly wejsciowej.
 Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall add rule name=""HAM RADIO CTRL Audio"" dir=in action=allow protocol=TCP localport=9401,9443 enable=yes profile=any"; Flags: runhidden waituntilterminated; StatusMsg: "Konfiguracja zapory (audio)..."
 ; Zadanie w Harmonogramie: automatyczne odnawianie certyfikatu Let's Encrypt.
-; POPRAWKA 2026-12-07 (na zywo: certyfikat sp3gskremote wygasl, zadanie nigdy
-; go nie odnowilo): (1) zadanie dziala jako SYSTEM, ktorego %APPDATA% to profil
+; Ustawienia zadania: (1) zadanie dziala jako SYSTEM, ktorego %APPDATA% to profil
 ; systemowy - bez --data nie widzialo konfiguracji DuckDNS i konczylo od razu;
 ; teraz dostaje folder danych uzytkownika, ktory instalowal. (2) uruchamiane
 ; CO TYDZIEN zamiast co 60 dni - --gen-cert samo sprawdza date i odnawia
@@ -243,9 +242,7 @@ begin
     MarkerFile := MarkerDir + '\install_lang.txt';
     SaveStringToFile(MarkerFile, LangCode, False);
 
-    // FIX (2026-10-20, live report: new favicon.ico shipped in a new EXE
-    // build never appeared on a running server - [static] MISSING FILE in
-    // the log despite the console confirming the latest [build] marker).
+    // FIX.
     // hamctrl.spec uses a PERSISTENT PyInstaller onefile extraction folder
     // (runtime_tmpdir=%APPDATA%\HAMCTRL\_runtime, see its own comment there)
     // instead of a fresh %TEMP%\_MEIxxxxxx each run, specifically so a 24/7
@@ -285,3 +282,4 @@ begin
     end;
   end;
 end;
+

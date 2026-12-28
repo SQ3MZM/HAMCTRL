@@ -70,6 +70,9 @@ async fn run_loop(
     // "the last 16s", which was misaligned from the transmission and lost most
     // stations (measured: 4 decodes vs 18 on a busy band).
     let lead_s = 0.5f64;   // let a signal starting slightly early through
+    // Decodes of the last minute (FT4: 30 s): (start of the window, results)
+    let mut history: Vec<(f64, Vec<DecodeResult>)> = Vec::new();
+    let mut history_mode = String::new();
 
     loop {
         let (decode_mode, rx_enabled, ap_hints) = {
@@ -93,23 +96,20 @@ async fn run_loop(
         // is fully in the buffer, then decode it from an aligned snapshot.
         let now_epoch = current_epoch();
         let pos = now_epoch % window_s;               // 0..window_s
-        // EARLY DECODE (handoff 2026-10-20, live report: automation missing
-        // reply slots / falling back a whole period): the old settle=0.3s-
-        // after-boundary wake meant the decode result reached Python
-        // 15.3-16.5s into the window, so _ft8_tx_sequence_inner started
-        // 1.5-3.3s late and, whenever what was left was shorter than the TX
-        // duration (~2.36s), the whole reply slipped a full 30s/15s period.
-        // The signal itself ends ~13.2s (FT8) / ~5.6s (FT4) into the window,
-        // so waking `early_s` BEFORE the boundary and snapshotting up to
-        // "now" instead of window_end+settle loses nothing but silence,
-        // while getting the result to the QSO engine ~1.2s sooner.
+        // Every window is decoded twice. The first time as soon as most signals
+        // can be read without their end (the error correction restores it):
+        // measured on a crowded 40 m band, 11.5 s of audio give 85 % of the
+        // stations of the full FT8 window, and 5.0 s of FT4 93 %. The operator
+        // sees them 2.3 s (FT4: 1.5 s) sooner and has that much more time to
+        // answer. The second time `early_s` before the boundary, when the
+        // signals (13.2 s in FT8, 5.6 s in FT4) are over; only what is new
+        // goes out then.
+        let first_s = if is_ft4 { 5.0f64 } else { 11.8f64 };
         let early_s = if is_ft4 { 1.0f64 } else { 0.9f64 };
-        let mut wait = (window_s - pos) - early_s;
+        let wait = (window_s - pos) - early_s;
         // TRUE UTC start of the window we're about to decode, captured NOW
         // (before sleeping) - NOT recomputed after waking. Bug found live
-        // 2026-08-26 (operator reported: "I can't tell who's replying to
-        // whom, the displayed decode time is the same period as when
-        // someone transmits to us"): the timeStr sent to Python/the UI used
+        // 2026-08-26: the timeStr sent to Python/the UI used
         // to be computed via utc_time_str() AFTER this sleep, i.e. at
         // window_start + window_s + settle - the START of the FOLLOWING
         // window, not the window whose audio was actually just decoded.
@@ -120,9 +120,37 @@ async fn run_loop(
         let mut window_start_epoch = now_epoch - pos;
         if wait < 0.0 {
             // Already past this window's wake point - take the next window.
-            wait += window_s;
             window_start_epoch += window_s;
         }
+        let mut sent: Vec<DecodeResult> = Vec::new();
+        let first_wait = window_start_epoch + first_s - current_epoch();
+        if rx_enabled && first_wait > 0.0 {
+            tokio::time::sleep(tokio::time::Duration::from_secs_f64(first_wait)).await;
+            let mode_now = cfg.read().await.ft8_decode_mode.clone();
+            let have = first_s + lead_s - 0.3;
+            if mode_now == decode_mode && buffer.available_seconds() as f64 >= have {
+                let elapsed = current_epoch() - window_start_epoch;
+                if let Some(mut samples) = buffer.snapshot((elapsed + lead_s - 0.3) as f32) {
+                    // The rest of the window is silence for now
+                    samples.resize(((window_s + lead_s) * 12000.0) as usize, 0.0);
+                    // No hints about our QSO here: a guess needs the whole signal
+                    let found = tokio::task::spawn_blocking(move || {
+                        let hints = ApHints::default();
+                        if is_ft4 { decode_ft4(&samples, &hints, &[], &mut |_, _| {}) } else { decode_ft8(&samples, &hints, &[], &mut |_, _| {}) }
+                    }).await;
+                    match found {
+                        Ok(f) => sent = f,
+                        Err(e) => error!("[ft8dec] early decode task panicked: {}", e),
+                    }
+                    let time_str = utc_time_str_at(window_start_epoch);
+                    for r in &sent {
+                        let line = format!("{}\n", decode_json(r, &time_str, &decode_mode, true));
+                        if stream.write_all(line.as_bytes()).await.is_err() { return; }
+                    }
+                }
+            }
+        }
+        let wait = window_start_epoch + window_s - early_s - current_epoch();
         tokio::time::sleep(tokio::time::Duration::from_secs_f64(wait.max(0.0))).await;
 
         if !rx_enabled {
@@ -150,6 +178,12 @@ async fn run_loop(
         if let Some(samples) = audio {
             let t0 = std::time::Instant::now();
             let mode_str = decode_mode.clone();
+            if history_mode != decode_mode { history.clear(); history_mode = decode_mode.clone(); }
+            history.retain(|(t, _)| window_start_epoch - t < 4.0 * window_s + 1.0);
+            // Same parity only (30 and 60 s ago), the latest first
+            let heard: Vec<DecodeResult> = history.iter().rev()
+                .filter(|(t, _)| (((window_start_epoch - t) / window_s).round() as i64) % 2 == 0)
+                .flat_map(|(_, r)| r.iter().cloned()).collect();
 
             // Stream each pass's results out to Python AS SOON AS that pass's
             // decode+dedup is done, instead of waiting for decode_ft8/ft4 to
@@ -179,7 +213,7 @@ async fn run_loop(
                     let pass_elapsed = t0.elapsed().as_secs_f64();
                     let _ = tx_batch.blocking_send((pass_elapsed, *timing, batch.to_vec()));
                 };
-                if is_ft4 { decode_ft4(&samples, &ap_hints, &mut on_pass) } else { decode_ft8(&samples, &ap_hints, &mut on_pass) }
+                if is_ft4 { decode_ft4(&samples, &ap_hints, &heard, &mut on_pass) } else { decode_ft8(&samples, &ap_hints, &heard, &mut on_pass) }
             });
 
             let time_str = utc_time_str_at(window_start_epoch);
@@ -209,22 +243,8 @@ async fn run_loop(
                     return;
                 }
                 for r in &batch {
-                    let json = serde_json::json!({
-                        "type":           "wsjtx_decode",
-                        "timeStr":        time_str,
-                        "snr":            r.snr_db.round() as i32,
-                        "deltaTime":      ((r.time_offset_s - 0.5) * 10.0).round() / 10.0,
-                        "deltaFreq":      r.freq_hz.round() as i32,
-                        "message":        r.message,
-                        "call_to":        r.call_to,
-                        "call_de":        r.call_de,
-                        "report_or_grid": r.report_or_grid,
-                        "mode":           mode_str,
-                        "isDxpedition":   r.is_dxpedition,
-                        "senderCall":     r.sender_call,
-                        "msgType":        r.msg_type,
-                    });
-                    let line = format!("{}\n", json);
+                    if sent.iter().any(|s| same_signal(s, r)) { continue; }   // shown after the first decode
+                    let line = format!("{}\n", decode_json(r, &time_str, &mode_str, false));
                     if stream.write_all(line.as_bytes()).await.is_err() {
                         return; // Connection lost
                     }
@@ -236,7 +256,7 @@ async fn run_loop(
             // 0 messages", indistinguishable from a genuinely empty/quiet
             // window. Log the JoinError so a decoder panic is visible in the
             // same log operators actually check.
-            let results = match decode_handle.await {
+            let mut results = match decode_handle.await {
                 Ok(r) => r,
                 Err(e) => {
                     error!("[ft8dec] decode task panicked: {}", e);
@@ -244,7 +264,11 @@ async fn run_loop(
                 }
             };
             let elapsed = t0.elapsed().as_secs_f32();
-            println!("[ft8dec] decoded {} messages in {:.2}s", results.len(), elapsed);
+            let only_early: Vec<DecodeResult> = sent.iter().filter(|s| !results.iter().any(|r| same_signal(s, r))).cloned().collect();
+            results.extend(only_early);
+            let n_results = results.len();
+            history.push((window_start_epoch, results));
+            println!("[ft8dec] decoded {} messages in {:.2}s", n_results, elapsed);
 
             // Wyslij czas dekodowania do Pythona jako osobna linia JSON - to
             // idzie do TEGO SAMEGO loga co "[ft8rx] dekod -> UI: ...", ktory
@@ -259,7 +283,7 @@ async fn run_loop(
             let stats = serde_json::json!({
                 "type": "decode_stats",
                 "decode_elapsed_s": elapsed,
-                "n_results": results.len(),
+                "n_results": n_results,
             });
             let stats_line = format!("{}\n", stats);
             if stream.write_all(stats_line.as_bytes()).await.is_err() {
@@ -267,6 +291,32 @@ async fn run_loop(
             }
         }
     }
+}
+
+/// The same message on the same frequency, decoded early and again.
+fn same_signal(a: &DecodeResult, b: &DecodeResult) -> bool {
+    a.message == b.message && (a.freq_hz - b.freq_hz).abs() < 8.0
+}
+
+/// One decode as a line for Python. `early` = the window is not over yet, more
+/// may come from it.
+fn decode_json(r: &DecodeResult, time_str: &str, mode: &str, early: bool) -> serde_json::Value {
+    serde_json::json!({
+        "type":           "wsjtx_decode",
+        "timeStr":        time_str,
+        "snr":            r.snr_db.round() as i32,
+        "deltaTime":      ((r.time_offset_s - 0.5) * 10.0).round() / 10.0,
+        "deltaFreq":      r.freq_hz.round() as i32,
+        "message":        r.message,
+        "call_to":        r.call_to,
+        "call_de":        r.call_de,
+        "report_or_grid": r.report_or_grid,
+        "mode":           mode,
+        "isDxpedition":   r.is_dxpedition,
+        "senderCall":     r.sender_call,
+        "msgType":        r.msg_type,
+        "early":          early,
+    })
 }
 
 fn current_epoch() -> f64 {

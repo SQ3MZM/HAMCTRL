@@ -2,8 +2,9 @@
 calls, own calls, mini-log, statistics). Every read must return the full
 result - without a lock SQLite gave "bad parameter" or an EMPTY log.
 
-Run: PYTHONIOENCODING=utf-8 python test_qso_db_threads.py   (a few seconds)
+Run: PYTHONIOENCODING=utf-8 python tests/test_qso_db_threads.py   (a few seconds)
 """
+import _root
 import collections, pathlib, sys, tempfile, threading
 import qso_db as q
 _dir = pathlib.Path(tempfile.mkdtemp())

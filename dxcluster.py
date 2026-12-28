@@ -32,9 +32,7 @@ except Exception:
     from pathlib import Path as _Path
     _DATA_DIR = _Path(__file__).parent
 
-# Dziennik polaczenia DX Clustera - zgloszone na zywo: "hamctrl nie ma
-# zaimplementowanych logow", wiec przy "ciagle sie rozlancza i laczy" nie
-# bylo jak sprawdzic co faktycznie sie dzieje (produkcyjny EXE dziala bez
+# Dziennik polaczenia DX Clustera - bez niego przy powtarzajacych sie rozlaczeniach nie bylo jak sprawdzic co faktycznie sie dzieje (produkcyjny EXE dziala bez
 # okna konsoli - print() ginie bez sladu). Osobny, maly plik tekstowy w
 # tym samym katalogu co config.DATA (czyli %APPDATA%\HAMCTRL na
 # Windowsie), zeby bylo co wkleic/przeczytac po fakcie zamiast zgadywac.
@@ -179,6 +177,7 @@ def _guess_mode(freq_hz: int, comment: str) -> str:
         (r'\bQ65\b',                'DIGI'),
         (r'\bJT(?:65|9|6M)\b',      'DIGI'),
         (r'\bRTTY\b',               'RTTY'),
+        (r'\bJTTY\b',               'JTTY'),
         (r'\bPSK(?:31|63)?\b',      'PSK'),
         (r'\bWSPR\b',               'DIGI'),
         (r'\bSSB\b',                'SSB'),
@@ -289,8 +288,7 @@ _DX_RE = re.compile(
     re.IGNORECASE
 )
 
-# FIX (2026-10-21, live report: spot comments showed "1755Z JO82" /
-# "1755Z00" glued on, or just the time when there was no comment): _DX_RE
+# FIX: _DX_RE
 # above only recognises the time when it's the LAST thing on the line.
 # Many clusters append more after it (the spotter's locator "1755Z JO82",
 # stray characters, BEL \x07 control chars), so the time silently ended up
@@ -400,9 +398,7 @@ class DXClusterClient:
                 await self._do_login()
 
                 # Receive lines
-                # Wykrywanie martwego polaczenia (zgloszone na zywo: admin w
-                # nocy "wylaczyl sie" i wrocil dopiero po recznym
-                # rozlacz/polacz). readline() bez limitu czasu wisial w
+                # Wykrywanie martwego polaczenia. readline() bez limitu czasu wisial w
                 # nieskonczonosc na polotwartym TCP (serwer/router zerwal
                 # polaczenie bez FIN) - _connected zostawal True, wiec ani
                 # petla reconnect, ani auto_connect przy logowaniu nic nie
@@ -566,8 +562,7 @@ class ClusterManager:
         # 300 (bylo 100): na zapchanym pasmie zalew spotow cyfrowych (FT8)
         # wypychal z tego bufora spoty CW/SSB w czasie znacznie krotszym niz
         # ich docelowy czas zycia na fladze wodospadu (SPOT_FLAG_TTL_S w
-        # waterfall.js, 3 min) - zgloszone na zywo jako "flagi z dx clustra
-        # pala sie zbyt krotko".
+        # waterfall.js, 3 min) - flagi znikaly za wczesnie.
         self._spot_history: dict[str, list[dict]] = {}
         self._max_history = 300
 
@@ -650,3 +645,6 @@ class ClusterManager:
     async def shutdown_all(self):
         for user_id in list(self._clients.keys()):
             await self.disconnect_user(user_id)
+
+
+

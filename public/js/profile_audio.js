@@ -111,8 +111,7 @@ window.ProfileAudio = (function() {
     const micId = localStorage.getItem('ham_audio_micId');
     try {
       // Must match _txMic's constraints in ws.js exactly (the REAL TX
-      // capture) - reported live as "test shows a much stronger signal
-      // than what actually reaches the radio". Root cause: this used to
+      // capture) - otherwise the test shows a much stronger signal than what actually reaches the radio. Root cause: this used to
       // just pass `true`/deviceId with no explicit constraints, so
       // Chrome's own defaults applied - autoGainControl:true in
       // particular auto-boosts a quiet mic, showing a level the real
@@ -195,3 +194,4 @@ window.ProfileAudio = (function() {
 
   return { load, setOutput, setInput, testOutput, testInput, stopMeter };
 })();
+

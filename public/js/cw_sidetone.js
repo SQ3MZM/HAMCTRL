@@ -53,8 +53,7 @@ window.CwSidetone = (function() {
   function isEnabled() { return _enabled; }
 
   // Follows the SAME headphones/speaker choice as normal RX audio and
-  // the SSB monitor (tx_eq.js) - reported live as "CW tone doesn't come
-  // out of the speaker" because this used to just take whatever the
+  // the SSB monitor (tx_eq.js) - without it the CW tone could miss the chosen speaker, because this used to just take whatever the
   // browser's own unconfigured 'default' sink was, instead of the
   // device the rest of the app actually plays through.
   function _applySink() {
@@ -147,3 +146,4 @@ window.CwSidetone = (function() {
 
   return { setEnabled, isEnabled, handleWS, reapplyOutputSink };
 })();
+

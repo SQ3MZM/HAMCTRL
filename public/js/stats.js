@@ -77,7 +77,8 @@ async function open() {
   const f = Object.fromEntries(Object.entries(window.QSOLog.getFilters()).filter(([, v]) => v));
   const sel = document.getElementById('log-filter-user');
   const isAdminList = document.getElementById('log-filter-user-wrap')?.style.display !== 'none' && sel;
-  const who = [isAdminList ? sel.options[sel.selectedIndex]?.text : '', f.from || f.to ? `${f.from || '…'} – ${f.to || '…'}` : '',
+  const which = document.getElementById('log-filter-log');
+  const who = [which?.selectedOptions[0]?.text, isAdminList ? sel.options[sel.selectedIndex]?.text : '', f.from || f.to ? `${f.from || '…'} – ${f.to || '…'}` : '',
                f.call, f.band, f.mode].filter(Boolean).join(' · ');
   const body = box.querySelector('#qso-stats-body');
   box.querySelector('#qso-stats-who').textContent = who;

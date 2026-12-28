@@ -159,7 +159,7 @@ function buildCard(rot) {
       <div class="compass-wrap">
         <canvas id="compass-${rot.id}" width="180" height="180"
           onclick="Rotator.compassClick(event,${rot.id})"
-          title="Kliknij aby ustawić azymut"
+          title="${I18n.t('rot_click_card')}"
           style="cursor:crosshair;border-radius:50%;display:block;"></canvas>
         <div style="text-align:center;margin-top:6px;">
           <div class="az-val" id="rot-az-disp-${rot.id}">${rot.azimuth.toFixed(1)}°</div>

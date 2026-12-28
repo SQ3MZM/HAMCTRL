@@ -157,7 +157,9 @@ function _countryForCall(call) {
     const p = base.slice(0, len);
     if (_PREFIX_COUNTRY[p]) {
       const [name, iso2] = _PREFIX_COUNTRY[p];
-      return { name, flag: _isoToFlag(iso2) };
+      // The table's names are Polish; in English take the DXCC list's name.
+      const en = window.I18n?.current?.() === 'en' && window.NewOnes?.entity(c)?.name;
+      return { name: en || name, flag: _isoToFlag(iso2) };
     }
   }
   return null;
@@ -267,8 +269,7 @@ function _updateClock() {
   }
 }
 
-// FIX (2026-09-03, live report: "widze usera na FT8 ale inny grid w
-// makro a inny sie nadaje"): _myCall/_myGrid below were only ever set
+// FIX: _myCall/_myGrid below were only ever set
 // ONCE, here in init() at page load. saveProfile() (index.html) updates
 // window.CurrentUser.callsign after a PROFIL save but NEVER
 // window.CurrentUser.locator - so changing your own locator mid-session
@@ -289,8 +290,7 @@ function refreshOperatorInfo() {
 }
 
 // ── Init ──────────────────────────────────────────────────────────────────────
-// FIX (2026-10-17, live report: "w ft8 wystarczylo zmienic zakladke to
-// ciagle wyskakuje udp 2238"): init() runs every time the user switches
+// FIX: init() runs every time the user switches
 // INTO the FT8 tab (see ui.js setPage), not just once at app boot - the
 // monitor-active toast below used to fire unconditionally every single
 // time, since d.running is true on every check once the (auto-started)
@@ -364,7 +364,7 @@ async function startWsjtx() {
     });
     const d = await r.json();
     if (d.ok) {
-      _updateStatus({running:true, text:`Nasłuchuję UDP :${port}`});
+      _updateStatus({running:true, text:I18n.t('wj_listening') + ' :' + port});
       window.UI?.showToast(I18n.t('wj_toast_monitor_on_port').replace('{port}', port));
     }
   } catch(e) { window.UI?.showToast('✗ ' + e.message, 'error'); }
@@ -578,9 +578,7 @@ function toggleOwnRx() {
     btn.textContent = _ownRxEnabled ? I18n.t('wj_own_rx_stop') : I18n.t('wj_own_rx_start');
     btn.classList.toggle('active', _ownRxEnabled);
   }
-  // FIX (reported live 2026-08-26: "timer ft8 leci nawet jak zatrzymam
-  // odbior i pojde sobie np na cw"; refined 2026-09-03: "dlaczego timer
-  // dziala skoro tylko slucham"): the FT8 safety timer (Tx Watchdog)
+  // FIX: the FT8 safety timer (Tx Watchdog)
   // guards against UNATTENDED automated TX. RX being on is NECESSARY for
   // that (no decodes = nothing to auto-answer) but NOT SUFFICIENT - an
   // operator can have RX on purely to listen, with auto-answer
@@ -703,23 +701,6 @@ function _initHorizontalResizer() {
 // Proxy to WSJTXScope (buttons in the HTML call WSJTX.*, the logic lives in the scope module)
 function toggleTxFreeze() { window.WSJTXScope?.toggleTxFreeze(); }
 
-// Reset the Palette Adjust sliders (REF/ZERO/GAIN) to their default
-// values — both in the DOM (input + displayed number) and in the waterfall itself.
-function resetPaletteAdjust() {
-  const defaults = [
-    ['wj-palette-ref',  15,  '15',  v => window.WSJTXScope?.setPaletteReference(v / 100)],
-    ['wj-palette-zero', 0,   '0',   v => window.WSJTXScope?.setPaletteZero(v / 100)],
-    ['wj-palette-gain', 100, '1.0', v => window.WSJTXScope?.setPaletteGain(v / 100)],
-  ];
-  for (const [inputId, rawVal, label, apply] of defaults) {
-    const input = document.getElementById(inputId);
-    if (input) input.value = rawVal;
-    const valEl = document.getElementById(inputId + '-val');
-    if (valEl) valEl.textContent = label;
-    apply(rawVal);
-  }
-}
-
 // FAKE SPLIT (Rig Split): enable/disable shifting the VFO so the audio
 // tone is ~1500Hz (full power, no splatter at the filter edges). Controls
 // the radio during TX — enable it knowingly. State is saved in the config
@@ -758,14 +739,22 @@ function startTune() {
   // explicitly clicks again, rather than cutting off mid-adjustment.
   window.WS?.send({ type: 'ft8_tune', duration: 30, tone: 1500 });
 }
+// AUTO LEVEL: a tone whose level the server raises until the radio's ALC
+// starts to work; the level is remembered for the band.
+async function autoLevel() {
+  if (_tuneActive) { window.WS?.send({ type: 'ft8_tune_stop' }); return; }
+  if (await window.UI?.confirmModal(I18n.t('wj_level_q'), { okLabel: 'START' })) window.WS?.send({ type: 'digi_level' });
+}
+let _tuneBtn = 'wj-tune-btn';
 function _onTuneStatus(msg) {
   _tuneActive = !!msg.active;
-  const btn = document.getElementById('wj-tune-btn');
+  if (_tuneActive) _tuneBtn = msg.level ? 'wj-level-btn' : 'wj-tune-btn';
+  const btn = document.getElementById(_tuneBtn);
   if (btn) {
     // .wj-btn has no .active style of its own (unlike .rf-btn) - set the
     // red highlight inline so "currently transmitting a tone" is visually
     // obvious, not just a text-label change.
-    btn.textContent = _tuneActive ? '⏹ STOP' : '🎵 TUNE';
+    btn.textContent = _tuneActive ? '⏹ STOP' : _tuneBtn === 'wj-level-btn' ? I18n.t('wj_level') : '🎵 TUNE';
     btn.style.background = _tuneActive ? 'var(--red)' : '';
     btn.style.color      = _tuneActive ? 'white' : '';
   }
@@ -816,7 +805,7 @@ function _onAutoQsoStatus(msg) {
   if (msg.state !== undefined) _autoQsoState = msg.state;
   if (msg.partner !== undefined) {
     _autoQsoPartner = msg.partner;
-    // Reported live: the automation auto-starting a QSO on its own (a
+    // The automation auto-starting a QSO on its own (a
     // direct call while idle, see "Auto-starting QSO" in webapp.py - no
     // click involved at all) left the DX field/macro previews/RX+TX
     // waterfall markers completely untouched, so the operator had no
@@ -865,8 +854,7 @@ function _onAutoQsoStatus(msg) {
 // logging form (the same fields as manually clicking a row in
 // _selectRow) and draws the user's attention to it. DELIBERATELY does
 // NOT call addLog() — writing to the journal requires explicit
-// confirmation via the "+ LOG QSO" button, per the request: "log after
-// QSO completion via user confirmation".
+// confirmation via the "+ LOG QSO" button.
 function _onAutoQsoComplete(msg) {
   // NOTE: we use direct .value assignment instead of _setField(), because
   // _setField deliberately does NOT overwrite a field with an empty/falsy
@@ -878,7 +866,7 @@ function _onAutoQsoComplete(msg) {
   if (callEl) callEl.value = msg.dxCall || '';
   const gridEl = document.getElementById('wj-log-grid');
   if (gridEl) gridEl.value = msg.dxGrid || '';
-  // FIX (reported live 2026-08-24): this used to fall back to the literal
+  // FIX: this used to fall back to the literal
   // string '+00' whenever the completion broadcast carried an empty
   // report (e.g. a QSO that ended via 73/RR73 before any report was ever
   // exchanged - a real, if abnormal, sequence a partner can send). '+00'
@@ -993,7 +981,7 @@ function handleWS(msg) {
       // Sent when a manual FT8 TX (e.g. clicking a reply to a decode) had
       // missing fields (callTo/callDe/report) - without this the button
       // simply did nothing, with no error message at all.
-      window.UI?.showToast(`✗ FT8 TX: ${msg.error || 'blad'}`, 'error');
+      window.UI?.showToast(`✗ FT8 TX: ${msg.error || I18n.t('profile_error_fallback')}`, 'error');
       break;
     case 'ft8_waterfall': window.WSJTXScope?.onWaterfallData(msg); break;
     case 'ft8_tx_freq':   window.WSJTXScope?.onTxFreqUpdate(msg); break;
@@ -1252,7 +1240,6 @@ function getCqDecodes() {
 }
 
 function _decodeRowHtml(d, idx) {
-  if (_isHidden(d.message)) return '';
   // OUR OWN TRANSMISSION (is_tx): visually highlight with the wj-own-tx
   // class (a different color), so the user can tell what we TRANSMITTED
   // from what we RECEIVED. The ">>" prefix marks our own TX.
@@ -1291,6 +1278,16 @@ function toggleCqOnly() {
   _renderDecodes();
 }
 
+// Own transmissions and everything with our call or the station in DX Call.
+function _involvesUs(d) {
+  if (d.is_tx) return true;
+  const dx = (document.getElementById('wj-dx-call')?.value || '').trim().toUpperCase();
+  const mc = (_myCall || '').trim().toUpperCase();
+  const words = (d.message || '').toUpperCase().split(/\s+/)
+    .map(w => w.replace(/^<|>$/g, ''));
+  return !!((dx && words.includes(dx)) || (mc && words.includes(mc)));
+}
+
 function _renderDecodes() {
   const el = document.getElementById('wj-decodes');
   if (!el) return;
@@ -1302,17 +1299,16 @@ function _renderDecodes() {
   // DX Call field and our own call - otherwise, when the called station is
   // busy in a QSO with someone else, the operator can't tell whether it's
   // still working that QSO or already calling CQ again.
-  const dx = (document.getElementById('wj-dx-call')?.value || '').trim().toUpperCase();
-  const mc = (_myCall || '').trim().toUpperCase();
-  const _involves = (d) => {
-    if (d.is_tx) return true;
-    const words = (d.message || '').toUpperCase().split(/\s+/)
-      .map(w => w.replace(/^<|>$/g, ''));
-    return (dx && words.includes(dx)) || (mc && words.includes(mc));
-  };
-  const visible = _cqOnly
-    ? _decodes.filter(d => (d.message||'').toUpperCase().startsWith('CQ ') || _involves(d))
+  let visible = _cqOnly
+    ? _decodes.filter(d => (d.message||'').toUpperCase().startsWith('CQ ') || _involvesUs(d))
     : _decodes;
+  // HIDE WORKED applies to Band Activity only: a QSO already in the log may
+  // still be going on (a repeated report, a missing RR73) and stays visible in
+  // RX Frequency. The phone page has no such panel, so it is kept here there.
+  if (_hideWorked) {
+    const rxPanel = !!document.getElementById('wj-rx-freq-row');
+    visible = visible.filter(d => !_isHidden(d.message) || (!rxPanel && _involvesUs(d)));
+  }
   if (!visible.length) {
     el.innerHTML = _cqOnly
       ? `<div class="wj-empty">${I18n.t('wj_no_cq')}</div>`
@@ -1352,9 +1348,7 @@ function _renderDecodes() {
 // PTT ON (_addDecode triggers this render on every decode), so no
 // separate "live preview" row is needed.
 //
-// STICKY MATCH (2026-09-04, live report: "wszystkie ramki ktore sie tam
-// pokazuja nie moga znikac razem ze zmiana frq ... teraz znikaja dekody
-// jak tylko zmienisz frq"): the proximity check below used to be
+// STICKY MATCH: the proximity check below used to be
 // re-evaluated against the CURRENT rxFreq on EVERY render, so a decode
 // that matched a moment ago would vanish the instant the RX marker moved
 // even slightly — whether from the operator clicking a different signal
@@ -1390,7 +1384,9 @@ function _renderRxFreqPanel() {
     if (d._rxFreqMatched) return true;
     if (d.deltaFreq === undefined) return false;
     const isMatch = Math.abs(d.deltaFreq - rxFreq) <= RX_FREQ_TOLERANCE_HZ ||
-                     (d.is_tx && txHeld);
+                     (d.is_tx && txHeld) ||
+                     // hidden in Band Activity, so shown here on any frequency
+                     (_hideWorked && _isHidden(d.message) && _involvesUs(d));
     if (isMatch) d._rxFreqMatched = true;
     return isMatch;
   });
@@ -1545,7 +1541,7 @@ function _applyDxMatch(d) {
 // transmission. Shared by searchDxCall, _watchDxCall and
 // _onAutoQsoStatus - one search implementation instead of three copies.
 //
-// FIX (reported live 2026-08-25): this used to match `call` against ANY
+// FIX: this used to match `call` against ANY
 // token in the message ("XX0XXX XX1XXX -10" matched "XX0XXX" too, even
 // though XX1XXX is the one transmitting there and XX0XXX is just being
 // called BY them) - so typing/tracking a callsign in the DX field
@@ -1769,6 +1765,13 @@ function _macro3Report() {
   return sign + String(Math.abs(snr)).padStart(2, '0');
 }
 
+// Contest where locators are exchanged instead of reports (contest.py,
+// grid_exchange): macro 3 is "R KO02".
+function _gridContest() {
+  return !!window.Contest?.here?.('FT8')?.def.rgrid;
+}
+document.addEventListener('contest:changed', () => _updateMacroTexts());
+
 // Structured definition of macros F1-F7: [callTo, callDe, report].
 // callTo/callDe='CQ' means the special word CQ (not a callsign).
 function _txMacroParts(n) {
@@ -1778,7 +1781,7 @@ function _txMacroParts(n) {
   switch (n) {
     case 1:         return { callTo: 'CQ',   callDe: myCall, report: myGrid };
     case 2:         return { callTo: dxCall, callDe: myCall, report: myGrid };
-    case 3:         return { callTo: dxCall, callDe: myCall, report: _macro3Report(), rFlag: true };
+    case 3:         return { callTo: dxCall, callDe: myCall, report: _gridContest() ? myGrid.slice(0, 4) : _macro3Report(), rFlag: true };
     case 4:         return { callTo: dxCall, callDe: myCall, report: 'RRR' };
     case 5:         return { callTo: dxCall, callDe: myCall, report: '73'  };
     case 6:         return { callTo: dxCall, callDe: myCall, report: 'RR73' };
@@ -1794,7 +1797,7 @@ function _updateMacroTexts() {
   const macros = {
     1: `CQ ${myCall} ${myGrid}`,
     2: `${dxCall} ${myCall} ${myGrid}`,
-    3: `${dxCall} ${myCall} R${_macro3Report()}`,
+    3: `${dxCall} ${myCall} R${_gridContest() ? ' ' + myGrid.slice(0, 4) : _macro3Report()}`,
     4: `${dxCall} ${myCall} RRR`,
     5: `${dxCall} ${myCall} 73`,
     6: `${dxCall} ${myCall} RR73`,
@@ -1856,7 +1859,7 @@ function _macroNumberForText(text) {
   // A report with an "R" prefix (e.g. "R-18") is an acknowledgment +
   // measured report — a different macro from the first report/grid
   // (which has NO R prefix).
-  if (/^R[+-]\d+$/.test(lastWord)) return 3;
+  if (/^R[+-]\d+$/.test(lastWord) || / R [A-R]{2}\d{2}$/.test(upper)) return 3;
   // The remaining cases are the first numeric report (e.g. "-12") or a
   // grid (e.g. "JO72") exchange — both correspond to macro 2.
   return 2;
@@ -1896,8 +1899,7 @@ function _startTxWaitCountdown(waitSeconds, text) {
 function _onFt8TxStatus(d) {
   const btns = document.querySelectorAll('.wj-tx-btn');
   if (d.status === 'waiting') {
-    // Toast removed (2026-10-21, live request: "usun wyskakujace toasty ...
-    // skoro na ft8 sa one dublowane w dymku") - duplicated the
+    // Toast removed (2026-10-21) - it duplicated the
     // #wj-tx-wait-status countdown pill below, which already shows this
     // exact text persistently (the toast only flashed for a couple seconds).
     _startTxWaitCountdown(d.waitSeconds||0, d.text);
@@ -1995,8 +1997,7 @@ async function addLog() {
   const band   = _freqToBand(freq);
   const mode   = document.getElementById('wj-log-mode')?.value || 'FT8';
   const grid   = document.getElementById('wj-log-grid')?.value.trim().toUpperCase() || '';
-  // FIX (reported live 2026-08-24, matches the _onAutoQsoComplete fix
-  // above): '+00' looked like a real measured SNR, so an empty field
+  // FIX: '+00' looked like a real measured SNR, so an empty field
   // (report genuinely unknown) silently saved a fake-looking value into
   // the actual log entry instead of an honestly empty one.
   const rstS   = document.getElementById('wj-log-rst-sent')?.value || '';
@@ -2015,7 +2016,7 @@ async function addLog() {
     qso_date, time_on,
     rst_sent: rstS, rst_rcvd: rstR, comment,
     my_call: _myCall, my_gridsquare: _myGrid,
-    source: 'manual',
+    source: 'manual', contest_id: 'auto',
   };
 
   try {
@@ -2116,6 +2117,7 @@ function _onWsjtxQsoLogged(d) {
     my_gridsquare: (d.myGrid || _myGrid || window.AppState?.stationLocator || '').toUpperCase(),
     comment:       'Auto-logged by WSJT-X',
     source:        d.mode === 'FT4' ? 'ft4' : 'ft8',
+    contest_id:    'auto',
   };
   if (!qso.call) return;  // no callsign — don't log
   const token = localStorage.getItem('token') || '';
@@ -2255,7 +2257,7 @@ window.FT8Timer = (() => {
     // only called stopTx() (a cosmetic reset of the button highlight,
     // doesn't touch PTT or the engine) and houndStop(), so for the main
     // automation it didn't actually stop anything at all.
-    // haltTx() is the same full halt as the HALT TX button (PTT off +
+    // haltTx() is the same full halt as the STOP TX button (PTT off +
     // abort_qso + invalidating any in-flight scheduled retransmits).
     window.WSJTX?.haltTx();
     if (window.WSJTX?.houndStop) window.WSJTX.houndStop();
@@ -2264,8 +2266,7 @@ window.FT8Timer = (() => {
     // (see _ft8_operator_present in webapp.py). haltTx() alone
     // only stops the CURRENT transmission - without this extra block the
     // automation would catch the next caller right away, making the
-    // whole timer useless (exactly the problem reported: the timer was
-    // meant to cap TX time, but it interrupted at most one send).
+    // whole timer useless.
     window.WS?.send({ type: 'ft8_timer_expired' });
   }
 
@@ -2404,8 +2405,7 @@ function toggleHound(enabled) {
     // repeat his transmission of Tx3" with no attempt limit (R+rpt).
     // Without this the Hound called EXACTLY ONCE and went silent if the
     // Fox didn't manage to reply the first time (near-certain in a busy
-    // pile-up) - reported live as "the mode was a working TX", so this
-    // was a real functional regression.
+    // pile-up), which was a real functional regression.
     clearInterval(_hound.cycleTimer);
     _hound.cycleTimer = setInterval(_houndCycleCheck, 3000);
     window.UI?.showToast(I18n.t('wj_toast_hound_searching').replace('{call}', foxCall).replace('{freq}', _hound.txFreq));
@@ -2706,6 +2706,7 @@ function _updateCount() {
 function toggleHideWorked(chk) {
   _hideWorked = chk.checked;
   _renderDecodes();
+  _renderRxFreqPanel();
 }
 
 window.WSJTX = {
@@ -2715,13 +2716,16 @@ window.WSJTX = {
   toggleHideWorked, loadWorkedCalls: _loadWorkedCalls, toggleCountryMode,
   rerender() { _renderDecodes(); _renderRxFreqPanel(); },
   updateBeamRow, rotorGoBeam, rotorGoManual, rotorManualClose, rotorManualSubmit,
-  toggleTxFreeze, toggleFakeSplit, toggleCqOnly, toggleAutoSeq, setDecodeMode,
+  toggleTxFreeze, toggleFakeSplit, toggleCqOnly, toggleAutoSeq, setDecodeMode, decodeMode: () => _decodeMode,
   tuneToBand, setTxPeriod,
   setTxFreqManual, setRxFreqManual, rxEqTx, txEqRx,
   _selectRow, addLog, exportAdif,
   toggleHound, houndStop, houndConfirm,
   skipAutoQso,
-  resetPaletteAdjust, startTune,
+  startTune, autoLevel,
 };
 
 })();
+
+
+

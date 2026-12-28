@@ -53,9 +53,7 @@ const _DEFAULT_PERMS = {
 // per-user override. "split" was the first (needed for PTT to work
 // correctly with a split-frequency setup); "tuner"/"autotune" followed
 // the same reasoning (they used to piggyback on the unrelated freq/ptt
-// permissions). "agc" joined 2026-10-18 (an earlier per-user permission
-// attempt was reverted same day - user preferred the simpler single
-// whitelist switch, same as tuner/autotune). Used below to skip the
+// permissions). "agc" joined 2026-10-18 (a single whitelist switch, same as tuner/autotune). Used below to skip the
 // permsSet check entirely for these.
 const FEATURE_ONLY_KEYS = new Set(['split', 'tuner', 'autotune', 'agc']);
 
@@ -84,10 +82,9 @@ function applyPermissions(user) {
   if (Array.isArray(permsRaw)) {
     permsSet = new Set(permsRaw);
   } else {
-    // FIX (2026-09-03, live report: "zwykly user nie widzi buttona
-    // splitu"): a key absent from permsRaw entirely used to be treated
+    // FIX: a key absent from permsRaw entirely used to be treated
     // identically to one explicitly set to false - wrong for a key like
-    // "split" that only started actually being enforced this session
+    // "split" that only started being enforced later
     // (the SPLIT button used to be gated by "freq" instead, so most
     // existing accounts never got an explicit permissions.split value
     // saved at all). Missing now falls back to the same default a
@@ -102,8 +99,7 @@ function applyPermissions(user) {
   const activeFeatures = new Set((window._activeStaticFeatures || []).map(f => f.id || f));
   const featuresLoaded = window._activeStaticFeatures !== undefined && activeFeatures.size > 0;
 
-  // FIX (2026-09-03, live report: "admin zaznaczyl split w KONFIGURACJI,
-  // zwykly user dalej go nie widzi"): activeFeatures/featuresLoaded above
+  // FIX: activeFeatures/featuresLoaded above
   // were computed but NEVER actually consulted anywhere in this
   // function - data-perm only ever checked the per-USER permsSet, so the
   // admin's per-RIG whitelist (KONFIGURACJA -> FUNKCJE RADIA, features.py's
@@ -160,7 +156,7 @@ function applyPermissions(user) {
     el.disabled      = !has;
     el.style.opacity = has ? '' : '0.4';
     el.style.cursor  = has ? '' : 'not-allowed';
-    el.title         = has ? '' : `Brak uprawnienia: ${required}`;
+    el.title         = has ? '' : I18n.t('ui_no_perm') + ': ' + required;
   });
 
   // Callsign
@@ -217,3 +213,5 @@ window.Auth = { checkSession, logout, applyPermissions, reapplyPermissions };
 document.addEventListener('DOMContentLoaded', () => checkSession());
 
 })();
+
+

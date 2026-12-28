@@ -348,6 +348,37 @@ fn sync4d(cd: &[Complex<f32>], i0: isize, tmpl: &[[[Complex<f32>; NSPS2]; 4]; 4]
     sync
 }
 
+/// FT4: start and frequency of a signal known only by its power (see
+/// sync::find_power_ft4): whole sync blocks of 4 symbols against the signal,
+/// every 6 ms from -0.3 to 2.7 s and every 2.5 Hz within +-15 Hz.
+fn search_ft4(cd: &[Complex<f32>]) -> (f32, isize) {
+    const STEP: usize = 2;                      // every second sample is enough here
+    const LEN: usize = 4 * NSPS2 / STEP;
+    static T: std::sync::OnceLock<Vec<(f32, [[Complex<f32>; LEN]; 4])>> = std::sync::OnceLock::new();
+    let tmpl = T.get_or_init(|| (-6..=6).map(|n| {
+        let df = n as f32 * 2.5;
+        (df, std::array::from_fn(|b| std::array::from_fn(|j| {
+            let tone = FT4_COSTAS[b][j * STEP / NSPS2] as f32 / NSPS2 as f32;   // whole turns per symbol
+            Complex::from_polar(1.0f32, 2.0 * std::f32::consts::PI * (j * STEP) as f32 * (tone + df / FS4))
+        })))
+    }).collect());
+    let mut best = (f32::MIN, 0f32, 0isize);
+    for i0 in ((-0.3 * FS4) as isize..=(2.7 * FS4) as isize).step_by(4) {
+        for (df, blocks) in tmpl {
+            let mut sum = 0f32;
+            for (b, t) in blocks.iter().enumerate() {
+                let a = i0 + (FT4_COSTAS_POS[b] * NSPS2) as isize;
+                if a < 0 || a as usize + LEN * STEP > cd.len() { continue; }
+                let mut z = Complex::new(0f32, 0f32);
+                for (x, c) in cd[a as usize..].iter().step_by(STEP).zip(t) { z += x * c.conj(); }
+                sum += z.norm();
+            }
+            if sum > best.0 { best = (sum, *df, i0); }
+        }
+    }
+    (best.1, best.2)
+}
+
 /// FT4: ten sam schemat co demod_ft8 (pasmo podstawowe, dosynchronizowanie
 /// zespolone, FFT 32 na symbol), metryki 1-, 2- i 4-symbolowe -> 3 zestawy
 /// LLR. Bity w LLR sa w kolejnosci nadawania (scramblowane) - descrambling
@@ -363,12 +394,20 @@ pub fn demod_ft4(ws: &WindowSpectrum, coarse: &Candidate) -> Option<Demod> {
     // spektrogramu bywa przesuniety o 45-70 ms (zmierzone na pliku
     // referencyjnym ze slabymi CQ) - przy +-36 ms czesc sygnalow nigdy nie
     // trafiala we wlasciwe polozenie.
-    let i0 = (coarse.time_offset_s * FS4).round() as isize;
-    let mut ibest = i0;
-    let mut smax = f32::MIN;
-    for idt in (i0 - 60)..=(i0 + 60) {
-        let s = sync4d(&cd, idt, &tmpl, None);
-        if s > smax { smax = s; ibest = idt; }
+    let mut ibest;
+    if coarse.time_offset_s.is_nan() {
+        let (df, i0) = search_ft4(&cd);
+        ibest = i0;
+        f1 += df;
+        cd = downsample_gen(ws, f1, NFFT2_FT4, BAUD4, 4.5);
+    } else {
+        let i0 = (coarse.time_offset_s * FS4).round() as isize;
+        ibest = i0;
+        let mut smax = f32::MIN;
+        for idt in (i0 - 60)..=(i0 + 60) {
+            let s = sync4d(&cd, idt, &tmpl, None);
+            if s > smax { smax = s; ibest = idt; }
+        }
     }
     // Czestotliwosc i czas dokladnie: koherentnie po blokach Costas
     // (siatka zgrubna FT4 to ~10 Hz, wiec +-6 Hz).

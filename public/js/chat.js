@@ -43,9 +43,7 @@
     if (badge) { badge.hidden = true; badge.textContent = '0'; }
   }
 
-  // Desktop-only (2026-09-03, live report: the OPERATORZY+CZAT panel needs
-  // scrolling to reach, so a topbar icon+badge was added to flag unread
-  // messages without having to keep glancing down). Tracks whether the
+  // Desktop-only. Tracks whether the
   // panel is currently on-screen - also correctly goes false when the
   // operator switches to a different tab (switching tabs just toggles
   // .page-content's CSS display, which IntersectionObserver reports as
@@ -129,12 +127,7 @@
         <div class="chat-text">${esc(msg.text)}</div>`;
     }
 
-    // Newest-first (2026-09-03, live report: "najnowsze informacje
-    // powinny byc od gory... zaraz znikna" - the chat box is small by
-    // design (see the resize handle below), so with newest-at-bottom the
-    // operator had to actively scroll down every time just to see what
-    // was just said, and a message could scroll out of the tiny visible
-    // area within moments). Prepend instead of append - processing
+    // Newest-first. Prepend instead of append - processing
     // history in its normal oldest-to-newest order with insertBefore at
     // the front naturally ends up newest-on-top, no need to reverse the
     // array first.

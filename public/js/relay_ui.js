@@ -41,7 +41,7 @@ window.RelayUI = (function() {
         : (isOn ? `● ${_escapeHtml(r.name)}` : `○ ${_escapeHtml(r.name)}`);
       const title = isMomentary
         ? `Impuls ${r.pulse_s}s`
-        : (isOn ? 'Kliknij żeby wyłączyć' : 'Kliknij żeby włączyć');
+        : I18n.t(isOn ? 'relay_click_off' : 'relay_click_on');
       return `
         <button class="relay-btn" data-relay-id="${r.id}" onclick="RelayUI.action(${r.id})"
           title="${title}"
@@ -56,7 +56,7 @@ window.RelayUI = (function() {
 
   async function action(relayId) {
     if (!_connected) {
-      window.UI?.showToast?.('⛔ Kontroler przekaźników niepodłączony', 'error');
+      window.UI?.showToast?.(I18n.t('relay_offline'), 'error');
       return;
     }
     // Optimistic feedback — the button dims
@@ -71,7 +71,7 @@ window.RelayUI = (function() {
       });
       const data = await r.json();
       if (!r.ok || !data.ok) {
-        window.UI?.showToast?.('⛔ ' + (data.error || 'Błąd'), 'error');
+        window.UI?.showToast?.('⛔ ' + (data.error || I18n.t('profile_error_fallback')), 'error');
       }
     } catch(e) {
       window.UI?.showToast?.('⛔ ' + e.message, 'error');

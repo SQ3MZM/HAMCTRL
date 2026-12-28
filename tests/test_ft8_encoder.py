@@ -3,10 +3,11 @@
 test_ft8_encoder.py - Round-trip tests for ft8_encoder.py's callsign
 packing (pack77 / pack77_nonstandard), verified against unpack.py.
 
-Run: python test_ft8_encoder.py
+Run: python tests/test_ft8_encoder.py
 Requires PYTHONIOENCODING=utf-8 on Windows consoles (Polish characters in
 check() labels).
 """
+import _root
 import sys
 
 import ft8_encoder as fe

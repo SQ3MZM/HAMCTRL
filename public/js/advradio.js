@@ -17,7 +17,7 @@
  * same-day TX_BASS_SSB/TX_TREBLE_SSB/TBW_* addition (MK2-CI-V-guide sourced,
  * "HiFiSSB" investigation), and RIT/ΔTX (its own bespoke /api/rig/rit -
  * ON/OFF toggles worked, but the Hz value gave NG even after fixing its BCD
- * byte order, no further fix found - fully removed per user decision).
+ * byte order, no further fix found - fully removed).
  * AGC_MODE itself ALSO came back NG at first, but that one had a real bug
  * (1-indexed wire value, see civ_profiles.py's "wire_base" fix) rather than
  * a wrong address - fixed, not removed. See rigs/civ_profiles.py's removal
@@ -154,6 +154,8 @@ const AdvRadio = (() => {
         if (!s) continue;
         container.appendChild(buildRow(key, s, values[key]));
       }
+      // A radio without these settings: no empty box with a title alone
+      container.closest('.rf-section, .box')?.classList.toggle('adv-empty', !container.children.length);
     }
   }
 

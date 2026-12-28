@@ -76,44 +76,35 @@ function ensureSimAnchors(center) {
   }
 }
 
-// ── IC-7300 palette: deep dark navy → blue → cyan → yellow → red → white ────
+// ── Classic palette: navy → blue → cyan → green → yellow → orange → white ───
 const PALETTE_DEFAULT = (() => {
+  const st = [[0, 4, 14, 52], [45, 6, 40, 120], [90, 0, 110, 215], [130, 0, 205, 235],
+              [170, 60, 235, 110], [205, 250, 235, 40], [235, 255, 110, 20], [255, 255, 255, 255]];
   const p = new Uint32Array(256);
-  for (let i = 0; i < 256; i++) {
-    let r = 0, g = 0, b = 0;
-    if (i < 30) {
-      // Dark navy noise floor
-      b = Math.round(i * 2.5);
-    } else if (i < 75) {
-      // Navy → cobalt blue
-      r = 0;
-      g = Math.round((i - 30) * 1.8);
-      b = 100 + Math.round((i - 30) * 3);
-    } else if (i < 130) {
-      // Blue → electric cyan
-      r = 0;
-      g = 180 + Math.round((i - 75) * 1.3);
-      b = 255;
-    } else if (i < 185) {
-      // Cyan → emerald green → yellow
-      r = Math.round((i - 130) * 4.6);
-      g = 255;
-      b = Math.max(0, 255 - Math.round((i - 130) * 4.6));
-    } else if (i < 235) {
-      // Yellow → orange → bright red
-      r = 255;
-      g = Math.max(0, 255 - Math.round((i - 185) * 5.1));
-      b = 0;
-    } else {
-      // Peak saturation: red → pure white
-      r = 255;
-      g = Math.round((i - 235) * 12);
-      b = Math.round((i - 235) * 12);
-    }
+  for (let i = 0, k = 0; i < 256; i++) {
+    if (i > st[k + 1][0]) k++;
+    const t = (i - st[k][0]) / (st[k + 1][0] - st[k][0]);
+    const [r, g, b] = [1, 2, 3].map(c => Math.round(st[k][c] + t * (st[k + 1][c] - st[k][c])));
     p[i] = (255 << 24) | (b << 16) | (g << 8) | r; // ABGR
   }
   return p;
 })();
+
+// Scope level (0..255) → palette index. The radio already cuts the noise off
+// at its own REF level, so nothing is cut here: the square root lifts weak
+// signals and the top 20% is compressed, so strong ones still differ.
+// REF -15 dB is neutral, a lower REF makes the picture brighter.
+function _wfIndex(v) {
+  let x = Math.sqrt(Math.max(0, v) * Math.pow(2, -(_refLevelDb + 15) / 10) / 150);
+  if (x > 0.8) x = 1 - 0.2 * Math.exp(-(x - 0.8) / 0.2);
+  return Math.round(x * 255);
+}
+
+// Height of the spectrum line, 0..1. Weak signals are raised; the dB labels
+// in drawSpecGrid() use the same curve.
+const SPEC_CURVE = 0.65;
+function _specHeight(v) { return Math.pow(Math.max(0, v) / 255, SPEC_CURVE); }
+
 // Selectable palette (wf_palettes.js) - "default" = the one above.
 let PALETTE = PALETTE_DEFAULT;
 function _applyPalette(name) {
@@ -161,9 +152,7 @@ function init() {
     ro.observe(roTarget);
   }
 
-  // FIX (2026-10-20, live report: "button span jego nazwa wyswietla sie
-  // dopiero jak go wybierzesz... ponowne logowanie i znow button jest bez
-  // nazwy") - restoring the persisted span used to happen ONLY in a
+  // FIX - restoring the persisted span used to happen ONLY in a
   // separate 'app:ready' listener below, which can fire BEFORE this init()
   // (and therefore before #wf-btn-span even exists in the DOM, since
   // init() itself is what's gated on the canvases existing) - that
@@ -187,9 +176,7 @@ function init() {
   start();
 }
 
-// FIX (2026-10-17, live report: "wodospad dochodzi do konca okna,
-// mrygniecie, zaczyna od gory, w kolko" - caught live via diagnostic
-// logging). Root cause confirmed via console capture: a fractional
+// FIX. Root cause confirmed via console capture: a fractional
 // devicePixelRatio (1.75 - 175% Windows display scaling) combined with
 // the fractional CSS transform:scale() this app uses for its responsive
 // layout (#app-scale) makes the browser's sub-pixel layout measurements
@@ -199,8 +186,7 @@ function init() {
 // devicePixelRatio). Can't fix the browser's rounding, but setting
 // canvas.width/height unconditionally CLEARS the canvas (HTML spec) - so
 // every one of those +-2px jitters was wiping the waterfall, which reads
-// exactly like "reached the bottom and restarted" ("bardziej widoczne
-// przy zmniejszonym oknie" - more visible on a short canvas because the
+// exactly like "reached the bottom and restarted" (more visible on a short canvas because the
 // same lost scroll history is a bigger fraction of what's visible).
 // Fix: a tolerance band - don't touch (and don't clear) the canvas for a
 // sub-pixel-jitter-sized change. A REAL resize (window drag, tab switch,
@@ -387,13 +373,11 @@ function handleFilterWidth(msg) {
 // wlasne flagi CQ na wodospadzie FT8, patrz wsjtx_scope.js). Ta sama lista
 // trybow co w dxcluster.js (_spotModeToRigMode -> DIGI), zeby obie strony
 // kodu zgadzaly sie co do tego co jest "cyfrowe".
-const _SPOT_DIGI_MODES = new Set(['FT8', 'FT4', 'RTTY', 'PSK', 'PSK31', 'PSK63',
+const _SPOT_DIGI_MODES = new Set(['FT8', 'FT4', 'RTTY', 'JTTY', 'PSK', 'PSK31', 'PSK63',
   'JT65', 'JT9', 'DIGI', 'DATA', 'MFSK', 'OLIVIA', 'JS8', 'WSPR', 'MSK144', 'Q65']);
 
 // Flaga znika jesli korespondent nie zostal ponownie zaspotowany przez ten
-// czas - zgloszone na zywo: "flagi z dx clustra pala sie zbyt krotko...
-// jesli nie przyjdzie wiecej info z clustra to znikaja", chodzilo o to ze
-// znikaly dużo szybciej niz oczekiwane kilka minut (patrz tez bump
+// czas. Wczesniej znikaly duzo szybciej niz po kilku minutach (patrz tez bump
 // _max_history w dxcluster.py - powod byl czesciowo tam, wypychanie starych
 // spotow z bufora przez zalew spotow cyfrowych).
 const SPOT_FLAG_TTL_S = 180;
@@ -515,7 +499,7 @@ function drawFrame(data) {
   specCtx.beginPath();
   specCtx.moveTo(0, Hs);
   for (let i = 0; i < W; i++) {
-    const v = interpolate(data, i) / 255;
+    const v = _specHeight(interpolate(data, i));
     const y = Hs - v * (Hs - 8) - 4;
     specCtx.lineTo(i, y);
   }
@@ -529,7 +513,7 @@ function drawFrame(data) {
   specCtx.strokeStyle = '#22c55e';
   specCtx.lineWidth   = 1.8;
   for (let i = 0; i < W; i++) {
-    const v = interpolate(data, i) / 255;
+    const v = _specHeight(interpolate(data, i));
     const y = Hs - v * (Hs - 8) - 4;
     i === 0 ? specCtx.moveTo(i, y) : specCtx.lineTo(i, y);
   }
@@ -541,7 +525,7 @@ function drawFrame(data) {
     specCtx.strokeStyle = 'rgba(251, 191, 36, 0.75)';
     specCtx.lineWidth   = 1.2;
     for (let i = 0; i < W; i++) {
-      const v = interpolate(_peakHold, i) / 255;
+      const v = _specHeight(interpolate(_peakHold, i));
       const y = Hs - v * (Hs - 8) - 4;
       i === 0 ? specCtx.moveTo(i, y) : specCtx.lineTo(i, y);
     }
@@ -602,25 +586,9 @@ function drawFrame(data) {
       const i0 = Math.floor(src);
       const i1 = Math.min(data.length - 1, i0 + 1);
       const frac = src - i0;
-      let rawVal = (data[i0] || 0) * (1 - frac) + (data[i1] || 0) * frac;
+      const rawVal = (data[i0] || 0) * (1 - frac) + (data[i1] || 0) * frac;
 
-      // Apply REF LEVEL scaling for signal contrast. FIX (2026-10-17, live
-      // report: "bardzo silne sygnaly widac ale slabe juz gina w tle"):
-      // the old formula was pure linear ((v-floor)*1.5), which gave a weak
-      // signal just above the noise floor almost no separation from it -
-      // e.g. a signal only 15% above floor mapped to palette index ~7,
-      // still deep in PALETTE's own dark-navy "noise floor" band (0-29) -
-      // while anything reasonably strong already saturated to white by
-      // ~77% raw. A gamma/sqrt-like curve (exponent <1) applied to the
-      // above-floor portion boosts WEAK signals much more than strong ones
-      // (standard "waterfall gain" technique in real SDR software), so a
-      // signal barely above the floor now lands solidly in the visible
-      // blue zone instead of disappearing into the background, without
-      // blowing out strong signals sooner than before.
-      const above = Math.max(0, rawVal / 255.0 - (0.10 + (_refLevelDb + 15) * 0.005));
-      const norm = Math.pow(above, 0.6) * 1.05;
-      const mapped = Math.min(255, Math.max(0, Math.round(norm * 255)));
-      d32[i] = PALETTE[mapped];
+      d32[i] = PALETTE[_wfIndex(rawVal)];
     }
     wfCtx.putImageData(lineImg, 0, 0);
   }
@@ -705,7 +673,7 @@ function drawSpecGrid(ctx, W, H) {
     // dB label on the left
     ctx.fillStyle = 'rgba(148, 163, 184, 0.45)';
     ctx.font = '9px "JetBrains Mono", monospace';
-    const label = '-' + Math.round((db / H) * 70 - _refLevelDb) + 'dB';
+    const label = '-' + Math.round((1 - Math.pow(1 - db / H, 1 / SPEC_CURVE)) * 70 - _refLevelDb) + 'dB';
     ctx.fillText(label, 6, db + 3);
   }
 
@@ -900,7 +868,7 @@ function updateSourceBadge() {
   const el = document.getElementById('wf-source-badge');
   if (!el) return;
   if (source === 'off') {
-    el.textContent = '○ RADIO WYŁĄCZONE';
+    el.textContent = I18n.t('wf_radio_off');
     el.style.color = 'var(--red)';
     return;
   }
@@ -928,11 +896,11 @@ async function startScope(port, civAddr) {
     });
     const res = await r.json();
     window.UI?.showToast(res.sim
-      ? '⚠ Scope: symulacja (sprawdź baud 115200)'
-      : '✓ Scope: połączono z radiem');
+      ? I18n.t('wf_scope_sim')
+      : I18n.t('wf_scope_ok'));
     updateSourceBadge();
     return res;
-  } catch(e) { window.UI?.showToast('✗ Błąd uruchamiania scope', 'error'); }
+  } catch(e) { window.UI?.showToast(I18n.t('wf_scope_err'), 'error'); }
 }
 
 // ── Softkeys & Controls API ───────────────────────────────────────────────────
@@ -974,8 +942,7 @@ function setPeakHold(enabled) {
   _updateSoftkeys();
 }
 
-// FIX (2026-10-17, live report: CENT/FIX "do konca i tak nie wiem do czego
-// sluzy i czy dziala"): przycisk wczesniej TYLKO zmienial wlasny napis -
+// FIX: przycisk wczesniej TYLKO zmienial wlasny napis -
 // zadna wartosc nim sterowana nie byla nigdzie czytana, wiec realnie nic
 // nie robil. Teraz woła prawdziwa komende CI-V (27 14, patrz
 // civ.py::set_scope_mode) i czeka na ACK/NG radia, dokladnie jak setSpan().
@@ -997,10 +964,10 @@ async function setScopeMode(target) {
       lastMeta.scopeMode = target;
       _updateSoftkeys();
       window.UI?.showToast?.(target === 0x00
-        ? 'Wodospad: CENTER (podąża za VFO)'
-        : 'Wodospad: FIXED (stałe okno)', 'info');
+        ? I18n.t('wf_center')
+        : I18n.t('wf_fixed'), 'info');
     } else {
-      window.UI?.showToast?.('✗ Radio nie potwierdziło zmiany trybu wodospadu', 'error');
+      window.UI?.showToast?.(I18n.t('wf_mode_err'), 'error');
     }
   } catch(e) {
     console.warn('[wf] setScopeMode error:', e);
@@ -1123,3 +1090,6 @@ window.addEventListener('app:ready', () => {
 });
 
 })();
+
+
+

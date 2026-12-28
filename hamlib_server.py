@@ -188,6 +188,8 @@ class HamlibSession:
                 if not self._can_control():
                     return 'RPRT 0'  # radio busy — fake success, do nothing
                 hz = int(float(args[0]))
+                if self.app and self.app._vfo_refused(freq=hz):
+                    return 'RPRT -9'    # transmitting: no change of band
                 self.rig.freq = hz
                 if not self.rig.sim:
                     try: await self.rig.set_freq(hz)
@@ -243,6 +245,12 @@ class HamlibSession:
                 else:
                     on = raw_val in ('true', 'True', 'on', 'TX')
                 print(f"[hamlib:{self.slot}] PTT SET -> {'TX' if on else 'RX'} (sim={self.rig.sim}, ser={self.rig._ser is not None})", flush=True)
+                if on and self.app and (await self.app._is_split_cross_band())[0]:
+                    print(f"[hamlib:{self.slot}] PTT refused: split across bands", flush=True)
+                    return 'RPRT -9'
+                if on and self.app and not self.app._is_band_allowed():
+                    print(f"[hamlib:{self.slot}] PTT refused: band not allowed by the admin", flush=True)
+                    return 'RPRT -9'
                 self.rig.ptt = on
                 if not self.rig.sim:
                     if self.rig._ser:
@@ -270,6 +278,8 @@ class HamlibSession:
                 if not self._can_control():
                     return 'RPRT 0'
                 on = args[0] in ('1','true')
+                if self.app and self.app._vfo_refused(split=on):
+                    return 'RPRT -9'
                 self.rig.split = on
                 if not self.rig.sim:
                     try: await self.rig.set_split(on)

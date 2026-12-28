@@ -8,6 +8,7 @@ Thread-safe: each connection is created in the thread that uses it
 (check_same_thread=False + WAL mode for concurrent reads).
 """
 
+import json
 import sqlite3
 import uuid
 import time
@@ -93,6 +94,30 @@ CREATE TABLE IF NOT EXISTS qso (
     pota_ref        TEXT DEFAULT '',
     sota_ref        TEXT DEFAULT '',
     wwff_ref        TEXT DEFAULT ''
+);
+
+-- One contest entry of one operator. def = the rules frozen at the start
+-- (contest.py), my = own values of the exchange, station = data for the log
+-- sent to the organiser. Its contacts are the qso rows with this contest_id.
+CREATE TABLE IF NOT EXISTS contest (
+    id       TEXT PRIMARY KEY,
+    user_id  TEXT NOT NULL,
+    name     TEXT NOT NULL,
+    def      TEXT NOT NULL,
+    call     TEXT DEFAULT '',
+    grid     TEXT DEFAULT '',
+    my       TEXT DEFAULT '{}',
+    station  TEXT DEFAULT '{}',
+    started  TEXT NOT NULL,
+    ended    TEXT DEFAULT ''
+);
+
+-- Contest templates made by the operators
+CREATE TABLE IF NOT EXISTS contest_tpl (
+    user_id  TEXT NOT NULL,
+    id       TEXT NOT NULL,
+    def      TEXT NOT NULL,
+    PRIMARY KEY (user_id, id)
 );
 
 -- Uploads to Cloudlog / ClubLog still to be done (see webapp._upload_tick)
@@ -205,6 +230,14 @@ _NEW_COLUMNS = {
     "pota_ref":      "TEXT DEFAULT ''",
     "sota_ref":      "TEXT DEFAULT ''",
     "wwff_ref":      "TEXT DEFAULT ''",
+    # Contests: contest_id = row in the contest table ('' = the normal log),
+    # contest = its name for ADIF, stx/srx = serial numbers, exch = the rest
+    # of the received exchange as JSON.
+    "contest_id":    "TEXT DEFAULT ''",
+    "contest":       "TEXT DEFAULT ''",
+    "stx":           "TEXT DEFAULT ''",
+    "srx":           "TEXT DEFAULT ''",
+    "exch":          "TEXT DEFAULT ''",
 }
 
 # Fields added TOGETHER WITH prop_mode/sat_* (satellite) - but the ones
@@ -220,12 +253,22 @@ _EXTRA_FIELDS = [
 ]
 
 
+_CONTEST_FIELDS = ["contest_id", "contest", "stx", "srx", "exch"]
+
+
+def _contest_value(k, v) -> str:
+    if k == "exch" and isinstance(v, dict):
+        v = json.dumps(v, ensure_ascii=False) if v else ""
+    return str(v or "")[:500]
+
+
 def _migrate(conn: sqlite3.Connection) -> None:
     existing = {row[1] for row in conn.execute("PRAGMA table_info(qso)").fetchall()}
     for col, decl in _NEW_COLUMNS.items():
         if col not in existing:
             conn.execute(f"ALTER TABLE qso ADD COLUMN {col} {decl}")
             print(f"[qso_db] migration: added column '{col}'", flush=True)
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_qso_contest ON qso(user_id, contest_id)")
     conn.commit()
 
 
@@ -281,12 +324,17 @@ def add_qsos_bulk(user_id: str, qsos: list) -> dict:
                 except ValueError:
                     _tmin = -999
                 existing = conn.execute(
-                    "SELECT time_on FROM qso WHERE user_id=? AND UPPER(call)=? "
+                    "SELECT time_on, contest_id, stx FROM qso WHERE user_id=? AND UPPER(call)=? "
                     "AND UPPER(band)=? AND UPPER(mode)=? AND qso_date=?",
                     (user_id, call, _band, _mode, _date)
                 ).fetchall()
                 is_dupe = False
-                for (et,) in existing:
+                for et, _ecid, _estx in existing:
+                    # From a backup: the same contact is in the same log and
+                    # has the same number (an ADIF file knows neither)
+                    if "contest_id" in data and (_ecid, _estx) != (
+                            str(data["contest_id"] or ""), str(data.get("stx") or "")):
+                        continue
                     _et4 = (str(et) + "0000")[:4]
                     try:
                         _emin = int(_et4[:2]) * 60 + int(_et4[2:4])
@@ -320,6 +368,7 @@ def add_qsos_bulk(user_id: str, qsos: list) -> dict:
                     "freq_rx":       str(data.get("freq_rx", "")),
                     "band_rx":       str(data.get("band_rx", "")),
                     **{k: str(data.get(k, "")) for k in _EXTRA_FIELDS},
+                    **{k: _contest_value(k, data.get(k)) for k in _CONTEST_FIELDS},
                 }
                 cols = ", ".join(bulk_row.keys())
                 placeholders = ", ".join(f":{k}" for k in bulk_row.keys())
@@ -330,28 +379,38 @@ def add_qsos_bulk(user_id: str, qsos: list) -> dict:
     return {"inserted": inserted, "skipped": skipped, "duplicates": dupes}
 
 
-def _normalize_freq_mhz(freq) -> str:
-    """
-    The 'freq' field is stored as MHz (e.g. "21.095000"), matching ADIF.
-    Reported live (2026-08-24): a QSO logged while on a non-standard
-    frequency was saved with freq="21095000" instead of "21.095" - a raw
-    Hz value slipped through instead of MHz. No amateur band this project
-    tracks goes above 1300 MHz (23cm), so any numeric value bigger than
-    that is unambiguously Hz, not MHz - auto-correct it rather than store
-    a value that breaks ADIF export/CloudLog. Leaves anything that
-    doesn't parse as a plain number untouched (never raise here - this
-    guards a display field, not a required one).
-    """
-    s = str(freq or "").strip()
-    if not s:
-        return s
+_MICROWAVE = {"23cm", "13cm", "9cm", "6cm", "3cm", "1.2cm", "6mm", "4mm", "2.5mm", "2mm", "1mm"}
+
+
+def _mhz(freq, band=""):
+    """Number of MHz from MHz, kHz or Hz, None when it is not a number. The
+    band tells 10368 MHz (3cm) from 10120 kHz (30m)."""
     try:
-        v = float(s)
+        v = float(str(freq or "").strip())
     except ValueError:
-        return s
-    if v > 1300:
-        v /= 1e6
-    return f"{v:.6f}".rstrip("0").rstrip(".")
+        return None
+    if v > 1_000_000:
+        return v / 1e6
+    band = str(band or "").lower()
+    if v > 1000 and band not in _MICROWAVE and not (not band and 1240 <= v <= 1300):
+        return v / 1e3
+    return v
+
+
+def _normalize_freq_mhz(freq, band="") -> str:
+    """The 'freq' field is stored in MHz ("21.095"), whatever unit came in.
+    Anything that is not a plain number is left untouched."""
+    v = _mhz(freq, band)
+    return str(freq or "").strip() if v is None else f"{v:.6f}".rstrip("0").rstrip(".")
+
+
+def adif_freq(freq, band="") -> str:
+    """MHz for ADIF with at least three decimals: 14.290"""
+    v = _mhz(freq, band)
+    if not v:
+        return ""
+    whole, dec = f"{v:.6f}".split(".")
+    return f"{whole}.{dec.rstrip('0').ljust(3, '0')}"
 
 
 @_locked
@@ -373,7 +432,7 @@ def add_qso(user_id: str, data: dict) -> dict:
         # I18n lookup. Kept in Polish deliberately, do not translate.
         raise ValueError("Brak wymaganych pól: call, qso_date, time_on")
 
-    # DUPLICATE GUARD (handoff item G, 2026-10-20): the auto-QSO engine logs
+    # DUPLICATE GUARD (2026-10-20): the auto-QSO engine logs
     # on RR73 (qso_complete=True -> _log_completed_auto_qso -> abort_qso(),
     # see webapp.py) and goes back to IDLE - but the partner's own closing
     # message (R-xx or 73) can still be in flight and arrive a moment
@@ -388,17 +447,19 @@ def add_qso(user_id: str, data: dict) -> dict:
     # than ever silently dropping a real one).
     band = data.get("band", "")
     mode = data.get("mode", "")
-    _DUP_WINDOW_S = 300
+    contest_id = _contest_value("contest_id", data.get("contest_id"))
+    # In a contest only a double click is stopped - a real second contact is
+    # kept (marked as a duplicate there), because its number has been sent.
+    _DUP_WINDOW_S = 20 if contest_id and data.get("source") != "auto" else 300
     try:
         _new_dt = datetime.strptime(qso_date + time_on, "%Y%m%d%H%M%S")
         _dup_row = None
         _candidates = conn.execute(
             "SELECT * FROM qso WHERE user_id=? AND UPPER(call)=? AND band=? AND mode=? "
-            "ORDER BY qso_date DESC, time_on DESC LIMIT 5",
-            (user_id, call, band, mode)
+            "AND contest_id=? ORDER BY qso_date DESC, time_on DESC LIMIT 5",
+            (user_id, call, band, mode, contest_id)
         ).fetchall()
-        # DIAGNOSTIC (2026-10-21, live report: "co kazdy rr73 szlo do logu",
-        # 3 entries for the same call/band/mode within well under 300s -
+        # DIAGNOSTIC (2026-10-21: 3 entries for the same call/band/mode within well under 300s -
         # the guard above SHOULD have caught #2 and #3 but apparently
         # didn't; this logs the exact values compared so the next
         # occurrence shows WHY (case mismatch on band/mode, a band/freq
@@ -439,7 +500,7 @@ def add_qso(user_id: str, data: dict) -> dict:
         "time_off":      time_off,
         "band":          data.get("band", ""),
         "mode":          data.get("mode", ""),
-        "freq":          _normalize_freq_mhz(data.get("freq", "")),
+        "freq":          _normalize_freq_mhz(data.get("freq", ""), data.get("band", "")),
         "rst_sent":      data.get("rst_sent", "599"),
         "rst_rcvd":      data.get("rst_rcvd", "599"),
         "gridsquare":    (data.get("gridsquare") or "").upper(),
@@ -461,6 +522,7 @@ def add_qso(user_id: str, data: dict) -> dict:
         # Values are stored as received (no case-forcing - NAME/QTH/COUNTRY
         # are proper names, uppercasing them would mangle them).
         **{k: data.get(k, "") for k in _EXTRA_FIELDS},
+        **{k: _contest_value(k, data.get(k)) for k in _CONTEST_FIELDS},
     }
 
     # Columns built FROM row ITSELF (not a manually maintained VALUES list) -
@@ -604,7 +666,7 @@ def update_qso(user_id: str, qso_id: str, data: dict, is_admin: bool = False) ->
         "time_off":      data.get("time_off", data.get("time_on", "")),
         "band":          data.get("band", ""),
         "mode":          data.get("mode", ""),
-        "freq":          _normalize_freq_mhz(data.get("freq", "")),
+        "freq":          _normalize_freq_mhz(data.get("freq", ""), data.get("band", "")),
         "rst_sent":      data.get("rst_sent", "599"),
         "rst_rcvd":      data.get("rst_rcvd", "599"),
         "gridsquare":    (data.get("gridsquare") or "").upper(),
@@ -618,6 +680,8 @@ def update_qso(user_id: str, qso_id: str, data: dict, is_admin: bool = False) ->
         "freq_rx":       data.get("freq_rx", ""),
         "band_rx":       data.get("band_rx", ""),
         **{k: data.get(k, "") for k in _EXTRA_FIELDS},
+        # Only when sent: an edit in the normal log window must not wipe them
+        **{k: _contest_value(k, data[k]) for k in _CONTEST_FIELDS if k in data},
     }
     set_clause = ", ".join(f"{k}=:{k}" for k in fields)
     fields["id"]      = qso_id
@@ -632,11 +696,163 @@ def update_qso(user_id: str, qso_id: str, data: dict, is_admin: bool = False) ->
     return cur.rowcount > 0
 
 
-def delete_all(user_id: str) -> int:
-    """Delete all of a user's QSOs. Protected by a lock (called from a thread)."""
+def delete_all(user_id: str, log: str = "") -> int:
+    """Delete a user's QSOs - all, or only one part of the log (see _log_where).
+    Protected by a lock (called from a thread)."""
+    globals().pop("_WORKED_CACHE", None)
+    part, params = _log_where(log)
     with _conn_lock, _get_conn() as conn:
-        cur = conn.execute("DELETE FROM qso WHERE user_id=?", (user_id,))
+        cur = conn.execute("DELETE FROM qso WHERE user_id=?" + (f" AND {part}" if part else ""),
+                           [user_id] + params)
         return cur.rowcount
+
+
+# ── Contests ──────────────────────────────────────────────────────────────────
+def _log_where(log):
+    """'normal' / 'contest' / a contest id / '' = everything."""
+    log = str(log or "")
+    if log == "normal":
+        return "contest_id=''", []
+    if log == "contest":
+        return "contest_id<>''", []
+    return ("contest_id=?", [log]) if log and log != "all" else ("", [])
+
+
+def _contest_row(r) -> dict:
+    d = dict(r)
+    for k in ("def", "my", "station"):
+        d[k] = json.loads(d[k] or "{}")
+    return d
+
+
+@_locked
+def contest_add(user_id: str, name: str, rules: dict, call: str, grid: str, my: dict, station: dict) -> str:
+    """Start a contest; the one still open (if any) is ended."""
+    conn, cid = _get_conn(), str(uuid.uuid4())
+    now = datetime.now(timezone.utc).strftime("%Y%m%d%H%M%S")
+    conn.execute("UPDATE contest SET ended=? WHERE user_id=? AND ended=''", (now, user_id))
+    conn.execute("INSERT INTO contest (id, user_id, name, def, call, grid, my, station, started) "
+                 "VALUES (?,?,?,?,?,?,?,?,?)",
+                 (cid, user_id, name, json.dumps(rules, ensure_ascii=False), call, grid,
+                  json.dumps(my, ensure_ascii=False), json.dumps(station, ensure_ascii=False), now))
+    conn.commit()
+    return cid
+
+
+@_locked
+def contest_get(user_id: str, cid: str = "") -> dict | None:
+    """One contest, or - without an id - the open one."""
+    if cid:
+        r = _get_conn().execute("SELECT * FROM contest WHERE user_id=? AND id=?", (user_id, cid)).fetchone()
+    else:
+        r = _get_conn().execute("SELECT * FROM contest WHERE user_id=? AND ended='' ORDER BY started DESC",
+                                (user_id,)).fetchone()
+    return _contest_row(r) if r else None
+
+
+@_locked
+def contest_list(user_id: str) -> list:
+    """Newest first, without the rules."""
+    return [dict(r) for r in _get_conn().execute(
+        "SELECT c.id, c.name, c.call, c.started, c.ended, "
+        "(SELECT COUNT(*) FROM qso q WHERE q.user_id=c.user_id AND q.contest_id=c.id) AS qsos "
+        "FROM contest c WHERE c.user_id=? ORDER BY c.started DESC", (user_id,)).fetchall()]
+
+
+@_locked
+def contest_set(user_id: str, cid: str, **values) -> bool:
+    """Change name/call/grid/my/station; open=True continues it, False ends it."""
+    conn, sets = _get_conn(), {}
+    for k in ("name", "call", "grid", "my", "station"):
+        if k in values:
+            v = values[k]
+            sets[k] = json.dumps(v, ensure_ascii=False) if isinstance(v, dict) else str(v)
+    if not conn.execute("SELECT 1 FROM contest WHERE user_id=? AND id=?", (user_id, cid)).fetchone():
+        return False
+    if "open" in values:
+        now = datetime.now(timezone.utc).strftime("%Y%m%d%H%M%S")
+        if values["open"]:
+            conn.execute("UPDATE contest SET ended=? WHERE user_id=? AND ended='' AND id<>?", (now, user_id, cid))
+        sets["ended"] = "" if values["open"] else now
+    if sets:
+        conn.execute("UPDATE contest SET " + ", ".join(f"{k}=?" for k in sets) + " WHERE user_id=? AND id=?",
+                     [*sets.values(), user_id, cid])
+    conn.commit()
+    return True
+
+
+@_locked
+def contest_delete(user_id: str, cid: str, contacts: bool = False) -> int:
+    """Number of deleted contacts, -1 = nothing done. With contacts=False only
+    an empty contest is deleted."""
+    with _conn_lock, _get_conn() as conn:
+        if not conn.execute("SELECT 1 FROM contest WHERE user_id=? AND id=?", (user_id, cid)).fetchone():
+            return -1
+        if not contacts and conn.execute("SELECT 1 FROM qso WHERE user_id=? AND contest_id=?", (user_id, cid)).fetchone():
+            return -1
+        globals().pop("_WORKED_CACHE", None)
+        n = conn.execute("DELETE FROM qso WHERE user_id=? AND contest_id=?", (user_id, cid)).rowcount
+        conn.execute("DELETE FROM contest WHERE user_id=? AND id=?", (user_id, cid))
+        return n
+
+
+@_locked
+def contest_qsos(user_id: str, cid: str) -> list:
+    """Contacts of one contest in time order, `exch` as a dict."""
+    out = []
+    for r in _get_conn().execute("SELECT * FROM qso WHERE user_id=? AND contest_id=? "
+                                 "ORDER BY qso_date, time_on, created_at, rowid", (user_id, cid)):
+        d = dict(r)
+        try:
+            d["exch"] = json.loads(d["exch"] or "{}")
+        except ValueError:
+            d["exch"] = {}
+        out.append(d)
+    return out
+
+
+@_locked
+def contest_tables() -> dict:
+    """Everything needed to bring the contests back (backup)."""
+    conn = _get_conn()
+    return {t: [dict(r) for r in conn.execute(f"SELECT * FROM {t}")] for t in ("contest", "contest_tpl")}
+
+
+@_locked
+def contest_restore(tables: dict) -> None:
+    """Add what is missing, never replacing anything."""
+    conn = _get_conn()
+    for t in ("contest", "contest_tpl"):
+        cols = [r[1] for r in conn.execute(f"PRAGMA table_info({t})")]
+        for row in (tables or {}).get(t) or []:
+            if isinstance(row, dict) and row.get("id") and row.get("user_id") and row.get("def"):
+                use = [c for c in cols if c in row]
+                conn.execute(f"INSERT OR IGNORE INTO {t} ({', '.join(use)}) VALUES ({', '.join('?' * len(use))})",
+                             [row[c] for c in use])
+    conn.commit()
+
+
+@_locked
+def tpl_list(user_id: str) -> list:
+    return [json.loads(r[0]) for r in _get_conn().execute(
+        "SELECT def FROM contest_tpl WHERE user_id=? ORDER BY id", (user_id,))]
+
+
+@_locked
+def tpl_save(user_id: str, rules: dict) -> None:
+    conn = _get_conn()
+    conn.execute("INSERT OR REPLACE INTO contest_tpl (user_id, id, def) VALUES (?,?,?)",
+                 (user_id, rules["id"], json.dumps(rules, ensure_ascii=False)))
+    conn.commit()
+
+
+@_locked
+def tpl_delete(user_id: str, tid: str) -> bool:
+    conn = _get_conn()
+    cur = conn.execute("DELETE FROM contest_tpl WHERE user_id=? AND id=?", (user_id, tid))
+    conn.commit()
+    return cur.rowcount > 0
+
 
 @_locked
 def delete_qso(user_id: str, qso_id: str, is_admin: bool = False) -> bool:
@@ -664,7 +880,7 @@ def worked_before(user_id: str, call: str, band: str = None, mode: str = None) -
         "last_qso":     dict|None,  # most recent QSO {qso_date, band, mode}
       }
 
-    FIX (reported live 2026-08-26): this used to query across ALL users'
+    FIX: this used to query across ALL users'
     logs (no user_id filter at all) - "Szybki Log" flagged a call as a
     duplicate in red even if a DIFFERENT operator on this shared server
     had worked it, not the one currently logging. Every other lookup in
@@ -740,6 +956,11 @@ def _filter_where(user_id, is_admin, filter_uid, _get):
     if _get("mode"):
         where.append("mode=?")
         params.append(str(_get("mode")))
+
+    part, more = _log_where(_get("log"))
+    if part:
+        where.append(part)
+        params.extend(more)
     return where, params
 
 
@@ -831,9 +1052,7 @@ def list_qsos(user_id: str, is_admin: bool = False, filter_uid: str = None,
     server-side-only callers that never take "per" from client input
     (webapp.py's export handler strips it from the allowed filter set),
     so they opt in here to get the FULL matching set instead of silently
-    being clamped to the same 200 the paginated view uses. FIX
-    (2026-09-06, live report: "mam 30 tys QSO w logu, eksport dal tylko
-    200") - export_adif/export_csv already passed per=999999 intending
+    being clamped to the same 200 the paginated view uses. FIX - export_adif/export_csv already passed per=999999 intending
     "no limit", but this function clamped it right back down to 200
     regardless, because both callers shared the exact same cap.
     """
@@ -937,14 +1156,49 @@ def worked_calls(user_id: str, is_admin: bool = False,
     return out
 
 
-def export_adif(user_id: str, is_admin: bool = False, **filters) -> str:
-    """Export QSOs to ADIF format (.adi)."""
+def adif_mode(mode: str) -> tuple:
+    """(MODE, SUBMODE): in ADIF the PSK speeds are submodes of PSK, JTTY of MFSK,
+    USB and LSB of SSB."""
+    m = str(mode or "").upper()
+    if m in ("USB", "LSB"):
+        return "SSB", m
+    if m == "JTTY":
+        return "MFSK", m
+    return ("PSK", m) if m in ("PSK31", "PSK63", "PSK125") else (mode, "")
+
+
+def _zone(v) -> str:
+    """Zone number, "" for the letters of a society in the IARU contest."""
+    v = str(v or "").strip()
+    return v if v.isdigit() else ""
+
+
+def contest_adif(q: dict, sent: str = "") -> list:
+    """ADIF contest fields of one QSO as (tag, value). sent = our exchange
+    without the report and the number."""
+    try:
+        exch = json.loads(q.get("exch") or "{}")
+    except (ValueError, TypeError):
+        exch = {}
+    out = [("CONTEST_ID", q.get("contest")), ("STX", q.get("stx")), ("SRX", q.get("srx")), ("STX_STRING", sent),
+           ("SRX_STRING", " ".join(str(v) for v in exch.values() if v))]
+    if not q.get("cqz"):
+        out.append(("CQZ", _zone(exch.get("zone"))))
+    if not q.get("ituz"):
+        out.append(("ITUZ", _zone(exch.get("itu"))))
+    if not q.get("state"):
+        out.append(("STATE", exch.get("state")))
+    return [(t, str(v)) for t, v in out if v]
+
+
+def export_adif(user_id: str, is_admin: bool = False, contest: dict | None = None, **filters) -> str:
+    """Export QSOs to ADIF format (.adi). contest = contest.adif_info()."""
     data   = list_qsos(user_id, is_admin, per=999999, unbounded=True, **filters)
     qsos   = data["qsos"]
     now    = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
 
     lines  = [
-        f"Ham Radio CTRL — QSO Log Export",
+        *(contest["header"] if contest else ["Ham Radio CTRL — QSO Log Export"]),
         f"<ADIF_VER:5>3.1.4",
         f"<PROGRAMID:13>HamRadioCtrl",
         f"<CREATED_TIMESTAMP:15>{datetime.now(timezone.utc).strftime('%Y%m%d %H%M%S')}",
@@ -963,8 +1217,9 @@ def export_adif(user_id: str, is_admin: bool = False, **filters) -> str:
         rec += field("TIME_ON",       q["time_on"])
         rec += field("TIME_OFF",      q["time_off"])
         rec += field("BAND",          q["band"])
-        rec += field("MODE",          q["mode"])
-        rec += field("FREQ",          q["freq"])
+        rec += field("MODE",          adif_mode(q["mode"])[0])
+        rec += field("SUBMODE",       adif_mode(q["mode"])[1])
+        rec += field("FREQ",          adif_freq(q["freq"], q["band"]))
         rec += field("RST_SENT",      q["rst_sent"])
         rec += field("RST_RCVD",      q["rst_rcvd"])
         rec += field("GRIDSQUARE",    q["gridsquare"])
@@ -986,7 +1241,7 @@ def export_adif(user_id: str, is_admin: bool = False, **filters) -> str:
         rec += field("PROP_MODE",     q.get("prop_mode", ""))
         rec += field("SAT_NAME",      q.get("sat_name", ""))
         rec += field("SAT_MODE",      q.get("sat_mode", ""))
-        rec += field("FREQ_RX",       q.get("freq_rx", ""))
+        rec += field("FREQ_RX",       adif_freq(q.get("freq_rx"), q.get("band_rx")))
         rec += field("BAND_RX",       q.get("band_rx", ""))
         # NAME/QTH/geo for the other station — NAME/QTH entered manually or
         # (COUNTRY/CONT) from the local prefix table (dxcc.js); DXCC/CQZ/
@@ -1016,6 +1271,8 @@ def export_adif(user_id: str, is_admin: bool = False, **filters) -> str:
         rec += field("POTA_REF",      q.get("pota_ref", ""))
         rec += field("SOTA_REF",      q.get("sota_ref", ""))
         rec += field("WWFF_REF",      q.get("wwff_ref", ""))
+        for tag, val in contest_adif({**q, "contest": contest["name"]} if contest else q, contest["sent"].get(q["id"], "") if contest else ""):
+            rec += field(tag, val)
         rec += "<EOR>"
         lines.append(rec)
 
@@ -1035,49 +1292,10 @@ def export_csv(user_id: str, is_admin: bool = False, **filters) -> str:
             "name","qth","dxcc","country","cont","cqz","ituz","state","iota",
             "qsl_sent","qsl_rcvd","lotw_qsl_sent","lotw_qsl_rcvd",
             "lotw_qslsdate","lotw_qslrdate","eqsl_qsl_sent","eqsl_qsl_rcvd",
-            "pota_ref","sota_ref","wwff_ref"]
+            "pota_ref","sota_ref","wwff_ref",
+            "contest","stx","srx","exch"]
     writer = csv.DictWriter(out, fieldnames=cols, extrasaction="ignore",
                             lineterminator="\r\n")
     writer.writeheader()
     writer.writerows(qsos)
     return out.getvalue()
-
-
-def export_edi(user_id: str, is_admin: bool = False, **filters) -> str:
-    """
-    Export QSOs to REG1TEST format (.edi) — the standard for VHF/UHF contests.
-    EDI (Electronic Data Interchange) format per IARU Region 1.
-    """
-    data = list_qsos(user_id, is_admin, per=999999, unbounded=True, **filters)
-    qsos = data["qsos"]
-
-    # Get station data from the first QSO
-    my_call = (qsos[0]["my_call"] if qsos else "") or user_id.upper()
-    my_grid = (qsos[0]["my_gridsquare"] if qsos else "")
-    now     = datetime.now(timezone.utc)
-
-    lines = [
-        "[REG1TEST]",
-        f"TName=Ham Radio CTRL Export",
-        f"TDate={now.strftime('%Y%m%d')};{now.strftime('%Y%m%d')}",
-        f"PCall={my_call}",
-        f"PWWLo={my_grid}",
-        f"PBand=",
-        f"PSect=",
-        f"RName=",
-        f"RBand=",
-        "[QSORecords;{len(qsos)}]",
-    ]
-
-    for q in qsos:
-        # EDI format: Date;Time;Call;Mode;SentNr;SentRST;RcvdNr;RcvdRST;Grid;Points;...
-        date = q["qso_date"]       # YYYYMMDD
-        time = q["time_on"][:4]    # HHMM
-        lines.append(
-            f"{date};{time};{q['call']};{q['mode']};"
-            f"001;{q['rst_sent']};001;{q['rst_rcvd']};"
-            f"{q['gridsquare']};0"
-        )
-
-    lines.append("[END;OF;FILE]")
-    return "\n".join(lines)

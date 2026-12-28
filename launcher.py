@@ -44,14 +44,12 @@ def _pause_if_interactive():
     console attached to read it from. FIX: the "--gen-cert" scheduled task
     (Task Scheduler, /RU SYSTEM, no interactive session - see
     HAMCTRL-installer.iss) calls this same code path after finishing, and
-    reinstalling (e.g. via update.bat, which re-runs the full installer)
+    reinstalling (the full installer is run again on every update)
     recreates that task with no explicit /ST, so Windows' "run as soon as
     possible after a missed start" behavior fires it almost immediately.
     With a bare input(), that scheduled run then blocks forever waiting for
     an Enter keypress nothing will ever send - showing up as an inert,
-    permanently-running HAM-RADIO-CTRL.exe process in Task Manager
-    ("phantom second instance", reported live after several reinstalls in
-    one session). Skipping the pause when stdin isn't a real interactive
+    permanently-running HAM-RADIO-CTRL.exe process in Task Manager. Skipping the pause when stdin isn't a real interactive
     terminal fixes that without touching the scheduled task itself."""
     try:
         if sys.stdin is not None and sys.stdin.isatty():

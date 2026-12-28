@@ -119,8 +119,7 @@ def _cert_days_left(path):
 
 def _cert_still_good(path, min_days: float = 30) -> bool:
     """An existing certificate is reused only while it has at least
-    `min_days` left. FIX (2026-12-07, live: sp3gskremote expired and "no
-    renewal helps"): _get_letsencrypt_cert returned ANY existing file
+    `min_days` left. FIX (2026-12-07): _get_letsencrypt_cert returned ANY existing file
     without looking at its dates, so every renewal attempt - the startup
     check, the admin shortcut, the scheduled task - handed back the same
     old certificate and never ran win-acme at all. An unreadable file
@@ -1071,3 +1070,4 @@ class TunnelManager:
             "type":   "tunnel_update",
             "tunnel": self.get_status(),
         })
+

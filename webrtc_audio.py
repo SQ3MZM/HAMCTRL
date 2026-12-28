@@ -30,7 +30,7 @@ async def _stun_url() -> str:
     open). aioice's gather_candidates() does a blocking socket.gethostbyname()
     on the STUN hostname for every single ICE gathering pass, so without
     caching, every PTT press pays a fresh DNS round-trip on top of the STUN
-    UDP round-trip. Reported live as noticeable TX start delay. Resolving
+    UDP round-trip. That is a noticeable TX start delay. Resolving
     once and reusing the numeric IP removes that repeated cost; falls back
     to the hostname if resolution fails so behavior is unchanged in the
     failure case. Run via asyncio.to_thread (not a plain blocking call) —

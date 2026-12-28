@@ -38,7 +38,7 @@ MODEL_URL  = "https://raw.githubusercontent.com/e04/deepcw-engine/main/model.onn
 META_URL   = "https://raw.githubusercontent.com/e04/deepcw-engine/main/model.onnx.json"
 
 # Diagnostic log for the "characters/words get jumbled in _consensus()"
-# class of bug reported live 2026-10-18 - raw per-window reads aren't
+# class of bug - raw per-window reads aren't
 # visible anywhere in production (print() is invisible once packaged, same
 # reason ptt_timing.log/dxcluster.log exist). One line per decoded window:
 # the raw reads that fed _consensus() plus what it produced, so a garbled

@@ -183,17 +183,29 @@ class AutoBackup:
     # ── restore ───────────────────────────────────────────────────────
     def read_log(self, name: str) -> list:
         """All contacts from one copy, as dicts."""
+        return self._read(name, ("qso",))["qso"]
+
+    def read_contests(self, name: str) -> dict:
+        """Contest tables from one copy (empty when it is from before them)."""
+        return self._read(name, ("contest", "contest_tpl"))
+
+    def _read(self, name, tables) -> dict:
+        out = {t: [] for t in tables}
         tmp = Path(tempfile.mkdtemp(prefix="hamctrl-restore-"))
         try:
             with zipfile.ZipFile(self.path(name)) as zf:
                 if "qso.db" not in zf.namelist():
-                    return []
+                    return out
                 with zf.open("qso.db") as i, open(tmp / "qso.db", "wb") as o:
                     shutil.copyfileobj(i, o)
             c = sqlite3.connect(str(tmp / "qso.db"))
             try:
                 c.row_factory = sqlite3.Row
-                return [dict(r) for r in c.execute("SELECT * FROM qso ORDER BY qso_date, time_on")]
+                there = {r[0] for r in c.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+                for t in there.intersection(tables):
+                    out[t] = [dict(r) for r in c.execute(
+                        f"SELECT * FROM {t}" + (" ORDER BY qso_date, time_on" if t == "qso" else ""))]
+                return out
             finally:
                 c.close()
         finally:

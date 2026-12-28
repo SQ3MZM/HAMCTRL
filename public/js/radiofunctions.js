@@ -148,8 +148,7 @@ const RadioFunctions = (() => {
       btn.dataset.actionId = a.id;
       btn.textContent = a.label.split('(')[0].trim(); // shorter label
       btn.title = a.label;
-      // FIX: MON used to send the radio's own CI-V MONI toggle - reported
-      // live as "seems like it doesn't work". Root cause: our own RX duck
+      // FIX: MON used to send the radio's own CI-V MONI toggle and seemed not to work. Root cause: our own RX duck
       // (setTxAudioDuck, see ws.js) mutes RX audio for the ENTIRE PTT
       // period specifically to hide MONI squeal during FT8 - so even a
       // correctly-toggled MONI could never actually be heard, since the
@@ -167,8 +166,7 @@ const RadioFunctions = (() => {
         // operator would never reach).
         if (window.CwSidetone?.isEnabled()) btn.classList.add('active');
         btn.onclick = async () => {
-          // FIX (2026-09-04, live report: "mon wlaczony a na cw cisza
-          // zamiast sluchac swojego sygnalu"): CW sidetone used to be
+          // FIX: CW sidetone used to be
           // armed ONLY when TxEq's SSB mic monitor actually managed to
           // start (isMonitorActive()) - but CW sidetone needs no
           // microphone at all, it's a tone synthesized locally on
@@ -484,3 +482,4 @@ const RadioFunctions = (() => {
 document.addEventListener('DOMContentLoaded', () => {
   setTimeout(() => RadioFunctions.refresh(), 600);
 });
+

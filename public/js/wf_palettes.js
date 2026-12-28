@@ -1,11 +1,10 @@
 /**
  * wf_palettes.js - selectable waterfall colour palettes (2026-11-14).
  *
- * Shared by both waterfalls: RADIO (waterfall.js, canvas) and FT8/WSJT-X
- * (wsjtx_scope.js, WebGL). "default" keeps each waterfall's own original
- * palette; the others are defined here as colour stops over 0..255 (weak
- * -> strong signal). The choice is per browser (localStorage) and changing
- * it in either place updates both waterfalls and both selectors at once.
+ * For the RADIO waterfall (waterfall.js); the FT8 / DIGI one has a single
+ * fixed palette (wsjtx_scope.js). "default" keeps the original palette; the
+ * others are defined here as colour stops over 0..255 (weak -> strong
+ * signal). The choice is per browser (localStorage).
  */
 window.WfPalettes = (() => {
   'use strict';

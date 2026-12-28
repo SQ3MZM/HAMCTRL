@@ -399,7 +399,9 @@ fn unpack_standard(bits77: &[u8], i3: u32) -> Option<Ft8Message> {
         }
     }
 
-    let message = format_message(&call_to, &call_de, &report_or_grid);
+    // Contest exchange "R KO02": the acknowledgment is a separate word
+    let shown = if r_flag && g15 < 32400 { format!("R {report_or_grid}") } else { report_or_grid.clone() };
+    let message = format_message(&call_to, &call_de, &shown);
     let sender_call = call_de.clone(); // typ 1/2: call_de JUZ jest prawdziwym nadawca
 
     Some(Ft8Message {

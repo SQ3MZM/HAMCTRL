@@ -127,7 +127,7 @@ const MAX_SUBTRACT_PASSES: usize = 4;
 // total slack is only 2.36s (15-12.64s), and 1.0s of RX alone was already
 // eating most of it, leaving under a second for TCP/Python/UI/human
 // reaction - nowhere near enough margin for a human to reliably click in
-// time, even though the user reports real WSJT-X rarely misses this.
+// time.
 // Measured against the WSJT-X reference file: 0.5s costs only 1 signal
 // out of 67 vs 1.0s (parallelism had already made the budget nearly
 // irrelevant to quality - the real cost only shows up below ~0.3s).
@@ -169,6 +169,9 @@ const AP_FULL_MAX_REL: f32 = 0.28;
 // niezgodnosc (zmierzone: do 0.15), ale przewage nad druga najwyzej 0.020;
 // prawdziwe trafienia zwykle 0.04-0.13.
 const AP_FULL_MIN_GAP: f32 = 0.035;
+// FT4 has fewer sync tones and shorter symbols: when the partner sent something
+// outside the list, the lead of the best guess reached 0.053 (500 weak signals).
+const AP_FULL_MIN_GAP_FT4: f32 = 0.055;
 
 /// AP "to jest CQ" zgaduje caly znak z bardzo malej liczby znanych bitow, wiec
 /// na zatloczonym pasmie (wielu kandydatow z dobra synchronizacja od
@@ -230,6 +233,17 @@ fn osd_accept(llr: &[f32; 174], cw: &[u8; 174]) -> bool {
 }
 const FT4_TIME_BUDGET_S: f64 = 0.25;
 
+// Stations heard 30 and 60 s ago (FT4: 15 and 30 s) but not found in this window (see
+// decode_heard). Measured on 1 h of a crowded 40 m band: about 1 more decode
+// per window (+4 %), half of them confirmed by jt9; with callsigns swapped
+// between the stations (every hit false) 1 hit in 240 windows.
+const HEARD_MIN_NSYNC: usize = 10;
+const HEARD_MIN_NSYNC_FT4: usize = 8;    // of 16 sync tones
+const HEARD_MAX_REL: f32 = 0.28;
+const HEARD_MIN_GAP: f32 = 0.05;
+const HEARD_MAX_REL_SINGLE: f32 = 0.24;   // repeated CQ: nothing to compare with
+const HEARD_MAX_DF: f32 = 2.0;
+
 /// Decode one FT8 window (nominally 15s, at least 12.5s, 12000 Hz float32).
 ///
 /// `on_pass_results` is called once per pass, with that pass's newly
@@ -242,7 +256,9 @@ const FT4_TIME_BUDGET_S: f64 = 0.25;
 /// offline), instead of after the full multi-pass+subtraction budget
 /// (~500ms-1s+ measured live) - see FT8_TIME_BUDGET_S's comment for the
 /// full history of why that gap mattered.
-pub fn decode_ft8(audio: &[f32], ap_hints: &ap::ApHints, on_pass_results: &mut dyn FnMut(&[DecodeResult], &PassTiming)) -> Vec<DecodeResult> {
+///
+/// `heard` are decodes of the previous windows with the same parity.
+pub fn decode_ft8(audio: &[f32], ap_hints: &ap::ApHints, heard: &[DecodeResult], on_pass_results: &mut dyn FnMut(&[DecodeResult], &PassTiming)) -> Vec<DecodeResult> {
     let p = &FT8;
     let min_samples = (12.5 * p.sample_rate as f64) as usize;
     if audio.len() < min_samples { return vec![]; }
@@ -267,13 +283,71 @@ pub fn decode_ft8(audio: &[f32], ap_hints: &ap::ApHints, on_pass_results: &mut d
         all_decoded.extend(new);
     }
 
+    let more = decode_heard(&residual, heard, &all_decoded, ap_hints, true);
+    if !more.is_empty() {
+        on_pass_results(&more, &PassTiming::default());
+        all_decoded.extend(more);
+    }
+
     all_decoded.sort_by(|a, b| a.freq_hz.partial_cmp(&b.freq_hz).unwrap_or(std::cmp::Ordering::Equal));
     all_decoded
 }
 
+/// Stations that were transmitting a moment ago stay on their frequency and
+/// time, and what they may send next is known, so it is enough to check which
+/// of those messages fits the signal. Finds signals too weak for a normal
+/// decode. Messages to us or from the QSO partner are left to the regular
+/// AP: a guess must never complete a contact.
+fn decode_heard(residual: &[f32], heard: &[DecodeResult], found: &[DecodeResult], hints: &ap::ApHints, is_ft8: bool) -> Vec<DecodeResult> {
+    let mut todo: Vec<&DecodeResult> = Vec::new();
+    for h in heard {
+        if h.call_de.is_empty() || h.call_to == hints.own_call || h.call_de == hints.own_call
+            || hints.partner_call.as_deref() == Some(h.call_de.as_str())
+            || found.iter().any(|x| x.call_de == h.call_de || (x.freq_hz - h.freq_hz).abs() < 4.0)
+            || todo.iter().any(|x| x.call_de == h.call_de) { continue; }
+        todo.push(h);
+    }
+    if todo.is_empty() { return vec![]; }
+    let p = if is_ft8 { &FT8 } else { &FT4 };
+    let min_nsync = if is_ft8 { HEARD_MIN_NSYNC } else { HEARD_MIN_NSYNC_FT4 };
+    let ws = if is_ft8 { baseband::window_spectrum(residual) } else { baseband::window_spectrum_ft4(residual) };
+    let spec = compute_spectrogram(residual, p, 2, 2);
+    let psd = sync::avg_psd(&spec);
+    todo.par_iter().filter_map(|h| {
+        let hyps = ap::build_heard_hypotheses(&h.call_to, &h.call_de, &h.report_or_grid);
+        let start = Candidate { freq_hz: h.freq_hz, time_offset_s: h.time_offset_s, score: 0.0 };
+        if hyps.len() == 0 { return None; }
+        let dm = if is_ft8 { baseband::demod_ft8(&ws, &start)? } else { baseband::demod_ft4(&ws, &start)? };
+        if dm.nsync < min_nsync || (dm.cand.freq_hz - h.freq_hz).abs() > HEARD_MAX_DF { return None; }
+        let (cw, rel, second) = ap::try_ap_full(&dm.llrs, &hyps, is_ft8)?;
+        let ok = if hyps.len() == 1 { rel < HEARD_MAX_REL_SINGLE } else { rel < HEARD_MAX_REL && second - rel > HEARD_MIN_GAP };
+        if !ok { return None; }
+        let data77: Vec<u8> = if is_ft8 { cw[..77].to_vec() } else { (0..77).map(|i| cw[i] ^ FT4_RVEC[i]).collect() };
+        let msg = unpack77(&data77)?;
+        let snr_db = if is_ft8 {
+            baseband::snr_from_tones(&dm.mag, &bits_to_symbols_ft8(&cw), 8, sync::local_noise(&psd, &spec, dm.cand.freq_hz + 22.0), SNR_OFFSET_FT8)
+        } else {
+            baseband::snr_from_tones(&dm.mag, &bits_to_symbols_ft4(&cw), 4, sync::local_noise(&psd, &spec, dm.cand.freq_hz + 31.0), SNR_OFFSET_FT4)
+        };
+        Some(DecodeResult {
+            freq_hz: dm.cand.freq_hz,
+            time_offset_s: dm.cand.time_offset_s,
+            snr_db,
+            message: msg.message,
+            call_to: msg.call_to,
+            call_de: msg.call_de,
+            report_or_grid: msg.report_or_grid,
+            mode: if is_ft8 { "FT8" } else { "FT4" }.to_string(),
+            is_dxpedition: msg.is_dxpedition,
+            sender_call: msg.sender_call,
+            msg_type: msg.msg_type,
+        })
+    }).collect()
+}
+
 /// Decode one FT4 window (nominally 7.5s, at least 4.5s, 12000 Hz float32).
-/// See decode_ft8 for `on_pass_results`.
-pub fn decode_ft4(audio: &[f32], ap_hints: &ap::ApHints, on_pass_results: &mut dyn FnMut(&[DecodeResult], &PassTiming)) -> Vec<DecodeResult> {
+/// See decode_ft8 for `heard` and `on_pass_results`.
+pub fn decode_ft4(audio: &[f32], ap_hints: &ap::ApHints, heard: &[DecodeResult], on_pass_results: &mut dyn FnMut(&[DecodeResult], &PassTiming)) -> Vec<DecodeResult> {
     let p = &FT4;
     let min_samples = (4.5 * p.sample_rate as f64) as usize;
     if audio.len() < min_samples { return vec![]; }
@@ -291,11 +365,18 @@ pub fn decode_ft4(audio: &[f32], ap_hints: &ap::ApHints, on_pass_results: &mut d
         // prog 0.4 dla nowego scoringu (jak FT8)
         let mut candidates = find_candidates_ft4(&spec, p, 60, 0.4);
         add_rx_candidate(&mut candidates, ap_hints, |m| find_candidates_ft4(&spec, p, m, -10.0));
+        candidates.extend(sync::find_power_ft4(&sync::avg_psd(&spec), &spec, 60));
         let find_cand_ms = t_cand.elapsed().as_secs_f64() * 1000.0;
         let ws = baseband::window_spectrum_ft4(&residual);
         let new = decode_and_subtract(&mut residual, &candidates, p, false, &ws, &spec, &all_decoded, deadline, spec_ms, find_cand_ms, ap_hints, on_pass_results);
         if new.is_empty() { break; }
         all_decoded.extend(new);
+    }
+
+    let more = decode_heard(&residual, heard, &all_decoded, ap_hints, false);
+    if !more.is_empty() {
+        on_pass_results(&more, &PassTiming::default());
+        all_decoded.extend(more);
     }
 
     all_decoded.sort_by(|a, b| a.freq_hz.partial_cmp(&b.freq_hz).unwrap_or(std::cmp::Ordering::Equal));
@@ -415,7 +496,8 @@ fn decode_and_subtract(
                         let ap_result = ap_result.or_else(|| {
                             if !near_rx { return None; }
                             let best = ap::try_ap_full(&dm.llrs, &ap_full, is_ft8);
-                            best.filter(|(_, rel, sec)| *rel < AP_FULL_MAX_REL && sec - rel > AP_FULL_MIN_GAP).map(|(cw, _, _)| cw)
+                            let gap = if is_ft8 { AP_FULL_MIN_GAP } else { AP_FULL_MIN_GAP_FT4 };
+                            best.filter(|(_, rel, sec)| *rel < AP_FULL_MAX_REL && sec - rel > gap).map(|(cw, _, _)| cw)
                         });
                         match ap_result {
                             Some(fixed) => fixed,
@@ -550,5 +632,42 @@ mod plausible_tests {
         for bad in ["492OBI", "1ABC", "K1", "SQ3MZMXX", "49ABC", ""] {
             assert!(!plausible_callsign(bad), "{bad}");
         }
+    }
+}
+
+#[cfg(test)]
+mod ft4_tests {
+    use super::*;
+
+    /// One FT4 window with "CQ K1ABC FN42" at 1500 Hz; SNR in 2500 Hz.
+    fn window(snr_db: f32, seed: u64) -> Vec<f32> {
+        let cw = &ap::heard_codewords("CQ", "K1ABC", "FN42")[0][1];
+        let wave = subtract::gen_ft4wave_complex(&bits_to_symbols_ft4(cw), 1500.0, 12000);
+        let mut s = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+        let mut rnd = || { s ^= s << 13; s ^= s >> 7; s ^= s << 17; (s >> 11) as f32 / (1u64 << 53) as f32 };
+        let amp = (2.0 * 10f32.powf(snr_db / 10.0) * 2500.0 / 6000.0).sqrt() * 0.01;
+        (0..90000).map(|i| {
+            let noise = 0.01 * (-2.0 * rnd().max(1e-9).ln()).sqrt() * (std::f32::consts::TAU * rnd()).cos();
+            noise + if i >= 7200 && i - 7200 < wave.len() { amp * wave[i - 7200].re } else { 0.0 }
+        }).collect()
+    }
+
+    fn count(snr_db: f32, heard: &[DecodeResult]) -> usize {
+        (0..20).filter(|&k| {
+            let r = decode_ft4(&window(snr_db, k + 1), &Default::default(), heard, &mut |_, _| {});
+            assert!(r.iter().all(|x| x.message == "CQ K1ABC FN42"), "false decode: {:?}", r.iter().map(|x| &x.message).collect::<Vec<_>>());
+            !r.is_empty()
+        }).count()
+    }
+
+    #[test]
+    fn weak_signals_and_memory() {
+        let n = count(-15.0, &[]);
+        assert!(n >= 18, "-15 dB: {n} of 20");
+        let heard = decode_ft4(&window(0.0, 99), &Default::default(), &[], &mut |_, _| {});
+        assert_eq!(heard.len(), 1);
+        let (alone, with) = (count(-18.5, &[]), count(-18.5, &heard));
+        assert!(with >= alone + 3, "-18.5 dB: {alone} alone, {with} with the memory");
+        assert_eq!(count(-60.0, &heard), 0, "noise only");
     }
 }

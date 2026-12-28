@@ -23,7 +23,7 @@ from PyInstaller.utils.hooks import collect_all, collect_submodules
 BASE = Path(os.getcwd())
 
 # ── scipy: tylko to, co faktycznie uzywane ────────────────────────────────────
-# FIX (2026-10-05, zgloszenie: "soft ma 400mb, trzeba zejsc z wagi"): cala
+# FIX: cala
 # baza kodu uzywa WYLACZNIE scipy.special.erf (ft8_encoder.py/ft4_encoder.py,
 # ksztaltowanie impulsu GFSK) i scipy.signal.resample_poly (tamze, resampling
 # PCM 12k->48k) - zweryfikowane grepem po calym repo. collect_all("scipy")
@@ -110,7 +110,7 @@ hiddenimports = [
     # "winloop", "orjson",  # odkomentuj jesli uzywasz
     # moduly projektu (zeby na pewno weszly)
     "config", "webapp", "server", "civ", "data", "auth",
-    "audio", "audio_stream", "audio_rust_bridge", "webrtc_audio", "upnp_ports", "ft8_all_log", "auto_backup", "cty_update",
+    "audio", "audio_stream", "audio_rust_bridge", "webrtc_audio", "upnp_ports", "ft8_all_log", "auto_backup", "cty_update", "contest", "contest_templates", "digi", "digi_modem", "jtty_modem",
     "qso_db", "qso_engine", "clock_check", "dxcluster", "rotator", "relay_controller",
     "tunnel_manager", "wsjtx_udp", "wsjtx_local", "com_bridge_ws",
     "rigcat", "hamlib_server", "hamlib_caps",
@@ -131,7 +131,7 @@ excludes = [
     "tkinter", "matplotlib", "PyQt5", "PyQt6", "PySide2", "PySide6",
     "pytest", "IPython", "notebook", "jupyter", "pandas",
     "PIL",  # jesli nie uzywasz Pillow po stronie serwera
-    # FIX (2026-10-05, zgloszenie: "soft ma 400mb"): ten srodowisko Pythona
+    # FIX: ten srodowisko Pythona
     # ma zainstalowany caly, niezwiazany z HAMCTRL stos ML/NLP (torch samo
     # w sobie 528 MB na dysku) - prawdopodobnie do innego projektu na tym
     # samym komputerze. onnxruntime (uzywany tu tylko do prostej inferencji
@@ -181,8 +181,7 @@ exe = EXE(
     strip=False,
     upx=False,            # UPX moze psuc niektore DLL - wylaczone dla stabilnosci
     upx_exclude=[],
-    # FIX (2026-09-21, live report: "co ~7 dni caly uklad sie rozjezdza,
-    # strona robi sie biala" na serwerze pracujacym 24/7). Domyslnie
+    # FIX. Domyslnie
     # (runtime_tmpdir=None) PyInstaller onefile rozpakowuje public/ (css,
     # js, index.html...) do losowego folderu pod %TEMP%\_MEIxxxxxx przy
     # KAZDYM starcie i zostawia go tam bez modyfikacji przez caly czas

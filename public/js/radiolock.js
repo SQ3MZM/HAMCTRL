@@ -111,7 +111,7 @@ async function lockRadio() {
   try {
     const r = await _api('/api/radio/lock', 'POST', {});
     if (!r.ok) { window.UI?.showToast('✗ ' + r.error, 'error'); }
-  } catch(e) { window.UI?.showToast('✗ Błąd blokady radia', 'error'); }
+  } catch(e) { window.UI?.showToast(I18n.t('rl_err_lock'), 'error'); }
 }
 
 async function releaseRadio() {
@@ -144,7 +144,7 @@ async function requestRadio() {
 async function rejectRequest(fromUid) {
   try {
     const r = await _api('/api/radio/reject-request', 'POST', { uid: fromUid });
-    if (!r.ok) window.UI?.showToast('✗ ' + (r.error || 'Błąd'), 'error');
+    if (!r.ok) window.UI?.showToast('✗ ' + (r.error || I18n.t('profile_error_fallback')), 'error');
   } catch(e) { window.UI?.showToast(I18n.t('toast_reject_error'), 'error'); }
 }
 
@@ -159,7 +159,7 @@ function handleRejected(msg) {
 }
 
 async function forceRelease() {
-  if (!await window.UI?.confirmModal('Wymusić zwolnienie radia? Aktywny operator straci dostęp.', { danger: true, okLabel: 'ZWOLNIJ' })) return;
+  if (!await window.UI?.confirmModal(I18n.t('rl_force_q'), { danger: true, okLabel: I18n.t('rl_force_ok') })) return;
   await _api('/api/radio/force-release', 'POST', {});
 }
 

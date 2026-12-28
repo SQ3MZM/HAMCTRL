@@ -336,13 +336,7 @@ async function loadBandsConfig() {
     // Modes and filters
     S.modes       = dm.enabledModes || dm.allModes || ['USB','LSB','AM','FM','CW'];
     S.modeFilters = dm.modeFilters  || {};
-    // DIAGNOSTIC (2026-10-21, live report: some operators intermittently see
-    // ALL modes as buttons on the RADIO tab instead of the admin-restricted
-    // set, even though the server-side modes_config.log confirms the backend
-    // always returned the correct restricted list for every request in that
-    // session - this is the frontend-side counterpart, to catch it from the
-    // browser's own console (F12) next time it happens, since static code
-    // review found only this one call site setting S.modes).
+    // DIAGNOSTIC.
     console.log('[modes-debug] loadBandsConfig: raw response', dm,
                 '-> S.modes =', S.modes);
 
@@ -386,7 +380,7 @@ function buildBandGrid() {
       const remembered = mem[b];
       const freq = remembered?.freq || r.def;
       const mode = remembered?.mode || S.mode;
-      return `<button class="band-btn" onclick="UI.gotoFreq(${freq},'${mode}')" title="Zapamiętane: ${(freq/1e6).toFixed(3)} MHz ${mode}">${b}</button>`;
+      return `<button class="band-btn" onclick="UI.gotoFreq(${freq},'${mode}')" title="${I18n.t('ui_remembered')}: ${(freq/1e6).toFixed(3)} MHz ${mode}">${b}</button>`;
     })
     .join('');
   ['band-grid','band-grid-left'].forEach(id => {
@@ -454,8 +448,7 @@ function setPTT(on) {
   // exactly when RX is already intentionally muted anyway (setTxAudioDuck,
   // above in updatePTT) - no NEW loss of RX audio versus today's normal PTT.
   if (S.mode !== 'CW' && on && !window.WS?.isTxActive?.()) {
-    // FIX (2026-10-17, live report via an independent SDR in Italy:
-    // "wcisniecie PTT nie odrazu transmituje, jest zwloka"): this used to
+    // FIX: this used to
     // send the CI-V ptt:true WS message FIRST and only start the mic/
     // audio pipeline (getUserMedia -> WebRTC) afterward - proven via
     // ptt_timing.log on the live station: audio.tx_active was False on
@@ -571,7 +564,7 @@ function updatePTT() {
     if (cross && !S.ptt) {
       btn.disabled = true;
       btn.classList.add('crossband-blocked');
-      btn.title = `⛔ Cross-band split: RX ${getBandName(S.freq)} / TX ${getBandName(S.freqB || S.freq)}. Wylacz split zeby nadawac.`;
+      btn.title = `⛔ Cross-band split: RX ${getBandName(S.freq)} / TX ${getBandName(S.freqB || S.freq)}. ${I18n.t('ui_xband')}`;
     } else {
       btn.disabled = false;
       btn.classList.remove('crossband-blocked');
@@ -745,7 +738,7 @@ function textPrompt(title, defaultValue) {
     const input   = document.getElementById('text-prompt-input');
     const titleEl = document.getElementById('text-prompt-title');
     if (!modal || !input) { resolve(null); return; }
-    if (titleEl) titleEl.textContent = title || 'WPISZ WARTOŚĆ';
+    if (titleEl) titleEl.textContent = title || I18n.t('ui_enter_value');
     input.value = defaultValue || '';
     _textPromptResolve = resolve;
     modal.style.display = 'flex';
@@ -818,7 +811,7 @@ function _confirmModalClose() {
 
 // ── Memories ──────────────────────────────────────────────────────────────────
 async function saveMemory() {
-  const name = (await textPrompt('NAZWA CZĘSTOTLIWOŚCI (opcjonalnie)', '')) ?? '';
+  const name = (await textPrompt(I18n.t('ui_freq_name'), '')) ?? '';
   S.memories.push({ freq: S.freq, mode: S.mode, name });
   S.saveMemories();
   renderMemories();
@@ -834,7 +827,7 @@ function renderMemories() {
   const el = document.getElementById('memory-list');
   if (!el) return;
   if (!S.memories.length) {
-    el.innerHTML = '<li style="padding:10px 8px;font-family:var(--mono);font-size:11px;color:var(--dim)">Brak zapisanych</li>';
+    el.innerHTML = '<li style="padding:10px 8px;font-family:var(--mono);font-size:11px;color:var(--dim)">' + I18n.t('ui_none_saved') + '</li>';
     return;
   }
   el.innerHTML = S.memories.map((m, i) => `
@@ -848,11 +841,16 @@ function renderMemories() {
 
 // ── Pages ─────────────────────────────────────────────────────────────────────
 function setPage(name) {
+  // One tab, two windows: FT8/FT4 and RTTY/PSK/JTTY (switched by Digi.pick)
+  if (name === 'digital') name = localStorage.getItem('digi_page') === 'digi' ? 'digi' : 'wsjtx';
+  const digital = name === 'digi' || name === 'wsjtx';
+  if (digital) localStorage.setItem('digi_page', name);
+  const tab = digital ? 'digital' : name;
   // Highlight the active tab
   document.querySelectorAll('.tab-btn').forEach(b => {
     const onclick = b.getAttribute('onclick') || '';
     b.classList.toggle('active',
-      onclick.includes("'" + name + "'") || onclick.includes('"' + name + '"'));
+      onclick.includes("'" + tab + "'") || onclick.includes('"' + tab + '"'));
   });
 
   // Switch the page (inline pages)
@@ -861,7 +859,7 @@ function setPage(name) {
   if (pg) pg.classList.add('active');
   // Block body scrolling on the FT8 and Radio pages (both use the fixed
   // single-screen layout - see updateScale() at the bottom of index.html)
-  const isWs = name === 'wsjtx';
+  const isWs = name === 'wsjtx' || name === 'digi';
   const isRad = name === 'radio';
   document.body.classList.toggle('page-wsjtx-active', isWs);
   document.body.classList.toggle('page-radio-active', isRad);
@@ -900,6 +898,7 @@ function setPage(name) {
     radio:     ['control', 'scope'],
     wsjtx:     ['control', 'scope', 'ft8'],  // scope too, for the VFO badge/freq
     dxcluster: ['control', 'dxcluster'],
+    digi:      ['control', 'digi'],
     log:       ['control'],
     profile:   ['control'],
     config:    ['control'],
@@ -913,7 +912,8 @@ function setPage(name) {
   }
 
   // Per-page actions
-  if (name === 'log')      { window.QSOLog?.load?.(); window.QSOLog?.loadAdminUsers?.(); }
+  if (name === 'digi') window.Digi?.open?.(); else window.Digi?.close?.(name);
+  if (name === 'log')      { window.QSOLog?.load?.(); window.QSOLog?.loadAdminUsers?.(); window.QSOLog?.loadContests?.(); }
   if (name === 'internet') { window.Tunnel?.load?.(); window.Tunnel?.checkCF?.(); window.Tunnel?.startAutoRefresh?.(); }
   else { window.Tunnel?.stopAutoRefresh?.(); }
   if (name === 'wsjtx')    {
@@ -954,9 +954,7 @@ function setPage(name) {
 // FIX (2026-09-03): this used to just overwrite the single #toast
 // element's text/timer on every call - a second toast arriving before
 // the first one's duration elapsed silently cut the first one off
-// before the operator could read it. Got measurably more likely the
-// same day this was found: this session added many new permission-
-// denied toasts (freq/mode/ptt/split/cw/log/rotor), several of which
+// before the operator could read it. Became more likely with the many permission-denied toasts (freq/mode/ptt/split/cw/log/rotor), several of which
 // can plausibly fire back-to-back (e.g. reconnect + a blocked action).
 // Now queues: a toast that arrives while one is showing waits its turn
 // instead of stomping on it. Capped at 4 pending so a pathological burst
@@ -967,8 +965,7 @@ let _toastQueue = [];
 let _toastShowing = false;
 let _recentToasts = []; // [{msg, at}] - shown OR currently queued, pruned by age
 
-// FIX (2026-10-17, live report: "jak sie zaloguje i przejme radio potrafi
-// tam wyskoczyc z 5 toastow"): several independent things (WSJT-X monitor
+// FIX: several independent things (WSJT-X monitor
 // status, radio-lock grant, online/lock-state broadcasts, etc.) can each
 // call showToast() within the same few seconds right after login/taking
 // the radio - none of that is wrong on its own, but with no
@@ -1024,8 +1021,7 @@ function fullRefresh() {
   updateFreqB();
   renderMemories();
   // Callsign in the header. Fallback to window.CurrentUser?.callsign
-  // (same pattern already used for my_gridsquare in qsolog.js) - reported
-  // live stuck at "--" while CurrentUser was already populated, so relying
+  // (same pattern already used for my_gridsquare in qsolog.js) - it could stay at "--" while CurrentUser was already populated, so relying
   // on S.callsign (AppState.callsign, set separately/async in auth.js)
   // alone isn't reliable enough for this to always show correctly.
   const cs = document.getElementById('callsign-display');
@@ -1203,7 +1199,7 @@ function updateFreqB() {
 // Manually type in the VFO-B frequency (modal opened by right-click)
 async function editVfoB() {
   const currentMHz = (S.freqB || S.freq) / 1e6;
-  const input = await textPrompt('CZĘSTOTLIWOŚĆ VFO-B (MHz)', currentMHz.toFixed(6));
+  const input = await textPrompt(I18n.t('ui_freq_b'), currentMHz.toFixed(6));
   if (input === null) return;
   // Accept the format: 14.074000 / 14074000 / 14074 kHz
   let hz;
@@ -1217,7 +1213,7 @@ async function editVfoB() {
     hz = n < 1000 ? n * 1e6 : (n < 100000 ? n * 1000 : n);
   }
   if (!hz || hz < 100000 || hz > 500000000) {
-    showToast('Nieprawidlowa czestotliwosc', 'error');
+    showToast(I18n.t('ui_bad_freq'), 'error');
     return;
   }
   S.freqB = hz;
@@ -1301,7 +1297,7 @@ function startAutotune() {
 //   Home/End    — +/- 10 kHz (very coarse tuning)
 //   +/- (num)   — switch to the next band up/down (if S.bands is defined)
 //   F1-F15      — CW macros, Esc stops CW (cw.js); in the FT8 tab F1-F6 =
-//                 FT8 macros and Esc = HALT TX (also cw.js)
+//                 FT8 macros and Esc = STOP TX (also cw.js)
 //   Ctrl+Space  — toggle PTT lock (click instead of hold)
 document.addEventListener('keydown', (e) => {
   if (e.target.tagName === 'INPUT' || e.target.tagName === 'SELECT' || e.target.tagName === 'TEXTAREA') return;
@@ -1325,22 +1321,22 @@ document.addEventListener('keydown', (e) => {
   else if (e.key === 'PageDown')  { e.preventDefault(); if (canCtrl) sendFreq(S.freq - 1000); }
   else if (e.key === 'Home')      { e.preventDefault(); if (canCtrl) sendFreq(S.freq + 10000); }
   else if (e.key === 'End')       { e.preventDefault(); if (canCtrl) sendFreq(S.freq - 10000); }
-  else if (e.key === ' ') { e.preventDefault(); if (!e.repeat && canCtrl) setPTT(true); }
+  else if (e.key === ' ') { e.preventDefault(); if (!e.repeat && canCtrl) { _spaceTx = true; setPTT(true); } }
   else if (e.key === 'Escape')    { if (S.ptt && canCtrl) setPTT(false); }
-  // F1-F6 - CW macros (if CW.sendMacro exists)
-  else if (e.key === 'F1') { e.preventDefault(); if (canCtrl) window.CW?.sendMacro?.(1); }
-  else if (e.key === 'F2') { e.preventDefault(); if (canCtrl) window.CW?.sendMacro?.(2); }
-  else if (e.key === 'F3') { e.preventDefault(); if (canCtrl) window.CW?.sendMacro?.(3); }
-  else if (e.key === 'F4') { e.preventDefault(); if (canCtrl) window.CW?.sendMacro?.(4); }
-  else if (e.key === 'F5') { e.preventDefault(); if (canCtrl) window.CW?.sendMacro?.(5); }
-  else if (e.key === 'F6') { e.preventDefault(); if (canCtrl) window.CW?.sendMacro?.(6); }
+  // F1-F15 (CW macros, recorded messages): cw.js
 });
 
-// Space released = PTT OFF (hold-to-transmit)
+// Space released = PTT OFF (hold-to-transmit), wherever the focus or the page
+// is by then - but only when Space started it: a space released for any other
+// reason must not stop FT8, DIGI or a locked PTT.
+let _spaceTx = false;
+function _spaceUp() { if (_spaceTx) { _spaceTx = false; setPTT(false); } }
 document.addEventListener('keyup', (e) => {
-  if (e.target.tagName === 'INPUT' || e.target.tagName === 'SELECT' || e.target.tagName === 'TEXTAREA') return;
-  if (e.key === ' ') { e.preventDefault(); setPTT(false); }
+  if (e.key !== ' ') return;
+  if (_spaceTx) e.preventDefault();
+  _spaceUp();
 });
+window.addEventListener('blur', _spaceUp);   // the key-up would go to another window
 
 // Scroll over the VFO — NOTE: individual frequency digits (.vfo-digit)
 // have THEIR OWN per-digit scroll handling (inline
@@ -1389,3 +1385,5 @@ window.UI = {
 window.fmtFreq = fmtFreq;
 
 })();
+
+

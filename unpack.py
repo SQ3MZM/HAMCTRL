@@ -158,7 +158,7 @@ def _unpack_g15(g15):
     """
     The inverse of _encode_g15. The encoder encodes (verified against WSJT-X):
       4-character grid -> 0..32399
-      "" -> 32401, "RRR" -> 32402, "RR73" -> 32403, "73" -> 32404
+      "" -> 32401, "RRR" -> 32402, "RR73" -> 32373 (32403 also read), "73" -> 32404
       +/-NN report (-30..+49) -> g15 = 32400 + (report + 35)  [r_flag=False]
       R+/-NN                  -> g15 = 32400 + (report + 35)  [r_flag=True]
     The R bit (R1) distinguishes an R-prefixed report from a bare one — it

@@ -150,7 +150,7 @@ window.AdminStatus = (function() {
         }
         window.UI?.showToast?.(I18n.t('adm_toast_restored'), 'info');
       } else {
-        if (status) { status.textContent = '✕ ' + (d.error || 'Błąd'); status.style.color = 'var(--red)'; }
+        if (status) { status.textContent = '✕ ' + (d.error || I18n.t('profile_error_fallback')); status.style.color = 'var(--red)'; }
       }
     } catch(e) {
       if (status) { status.textContent = '✕ ' + e.message; status.style.color = 'var(--red)'; }

@@ -269,8 +269,7 @@ window.TxEq = (() => {
       }
 
       // echoCancellation ON here (unlike the real TX capture in ws.js's
-      // _txMic, which stays fully raw) - reported live as a feedback
-      // howl when monitoring through speakers: the mic picks the
+      // _txMic, which stays fully raw) - otherwise there is a feedback howl when monitoring through speakers: the mic picks the
       // monitor's own speaker output back up and re-plays it in a loop.
       // This is a SEPARATE getUserMedia stream from the actual TX audio
       // sent to the radio, so enabling AEC only for local monitoring
@@ -329,8 +328,7 @@ window.TxEq = (() => {
         } catch (e) { console.warn('[txeq] monitor setSinkId:', e.message); }
       }
       // FIX: setSinkId() can silently re-suspend the context as a side
-      // effect of switching the audio output device - reported live as
-      // "SSB monitor totally silent" even with mic input confirmed
+      // effect of switching the audio output device - the SSB monitor stayed silent even with mic input confirmed
       // working (analyser peak rising) and the correct sinkId logged.
       // The resume() above happens BEFORE setSinkId, so it doesn't cover
       // this. Re-check/resume AFTER setSinkId, right before declaring the
@@ -449,7 +447,7 @@ window.TxEq = (() => {
   // arm CwSidetone, so it always read the STALE pre-toggle value (false,
   // right as monitorActive was about to flip true) and CW sidetone never
   // actually got enabled. SSB itself still worked (startMonitor() doesn't
-  // need this return value), which is exactly the reported split: SSB has
+  // need this return value), hence the difference: SSB has
   // sound, CW doesn't. Now async so the caller can await the real outcome.
   async function toggleMonitor() {
     if (monitorActive) { stopMonitor(); return false; }
@@ -496,3 +494,5 @@ window.TxEq = (() => {
     load, save, loadFromServer,
   };
 })();
+
+

@@ -34,10 +34,9 @@ let _tNext   = 0;      // time of the next expected update
 let _speed   = 0;      // °/s speed computed from previous updates
 
 // ── Compass ───────────────────────────────────────────────────────────────────
-// Theme-aware (2026-10-16, live report "rotor... sa na ciemno a powinny byc
-// na jasno... tylko waterfall mial zostac na ciemno"): unlike the waterfall/
+// Theme-aware: unlike the waterfall/
 // scope (an RF data plot, kept dark in every SDR app regardless of theme),
-// the user explicitly wants this compass to follow the day/night toggle.
+// this compass follows the day/night toggle.
 // Reads data-mode directly (not a CSS var — this is a <canvas>, drawn in
 // JS, not styled by CSS) once per frame; cheap enough at this size/rate.
 function _compassPalette() {
@@ -427,7 +426,7 @@ function onInput() {
   if (!inp||!prv) return;
   const t=parseTarget(inp.value);
   if (t) { prv.textContent='→ '+t.label; prv.style.color='var(--green)'; }
-  else   { prv.textContent=inp.value?'⚠ nieprawidłowy format':''; prv.style.color='var(--dim)'; }
+  else   { prv.textContent=inp.value?I18n.t('rot_bad_fmt'):''; prv.style.color='var(--dim)'; }
   setHint(t ? t.az : null);
 }
 
@@ -435,7 +434,7 @@ async function go() {
   const inp=document.getElementById('rot-target-inp');
   const t=parseTarget(inp?inp.value:'');
   if (!t) { window.UI?.showToast?.('⚠ Podaj stopnie (270) lub lokator (KO02)','error'); return; }
-  if (!_rotId) { window.UI?.showToast?.('⚠ Brak rotora','error'); return; }
+  if (!_rotId) { window.UI?.showToast?.(I18n.t('rot_none'),'error'); return; }
   try {
     const r=await fetch('/api/rotator/'+_rotId+'/position',{
       method:'POST', headers:{'Content-Type':'application/json'},
@@ -447,7 +446,7 @@ async function go() {
       if (inp) inp.value='';
       const prv=document.getElementById('rot-target-preview');
       if (prv) prv.textContent='';
-    } else window.UI?.showToast?.('✗ '+(res.error||'Błąd'),'error');
+    } else window.UI?.showToast?.('✗ '+(res.error||I18n.t('profile_error_fallback')),'error');
   } catch(e) { window.UI?.showToast?.('✗ '+e.message,'error'); }
 }
 
@@ -457,7 +456,7 @@ async function stop() {
     const r=await fetch('/api/rotator/'+_rotId+'/stop',{method:'POST'});
     const res=await r.json();
     if (res.ok) window.UI?.showToast?.('■ Zatrzymano');
-    else window.UI?.showToast?.('✗ '+(res.error||'Błąd'),'error');
+    else window.UI?.showToast?.('✗ '+(res.error||I18n.t('profile_error_fallback')),'error');
   } catch(e) { window.UI?.showToast?.('✗ '+e.message,'error'); }
 }
 
@@ -483,7 +482,7 @@ async function init() {
   if (cv && !cv._hasClickListener) {
     cv._hasClickListener = true;
     cv.style.cursor = 'crosshair';
-    cv.title = 'Kliknij na tarczę, aby wybrać kąt azymutu';
+    cv.title = I18n.t('rot_click_dial');
     cv.addEventListener('click', (e) => {
       // FIX (found reviewing an independent fork, 2026-10-16): the fork's
       // version of this handler computed x/y directly from

@@ -308,7 +308,7 @@ class RustAudioBridge:
         # about giving up on in-process WASAPI recovery after repeated
         # failed reopen attempts and exiting instead, so a full fresh
         # process/COM-enumerator state can pick the device up cleanly).
-        # FIX: reported live — a full HAMCTRL restart always restored RX
+        # FIX: a full HAMCTRL restart always restored RX
         # audio after the radio's USB Audio CODEC disappeared/reappeared
         # (power loss), but the in-process WASAPI reopen path alone did
         # not, even though it kept sending frames (silent ones). Nothing
@@ -346,9 +346,7 @@ class RustAudioBridge:
                 self._restart_count = 0
                 self._slow_retry = False  # a run that actually stuck - back to normal fast monitoring
             if self._restart_count >= 5 and not self._slow_retry:
-                # FIX (2026-09-21, live report: "po zaniku pradu audio nie
-                # wstaje, radio sie budzi ale nie ma audio na www, konsola
-                # mowi ze jest rust zaladowany" - a 24/7 unattended station).
+                # FIX.
                 # This guard used to `return` here, PERMANENTLY stopping the
                 # watchdog until a human manually restarted the whole
                 # server. It exists to stop hammering a genuinely-broken

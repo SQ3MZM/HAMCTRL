@@ -81,7 +81,7 @@ pub async fn run_audio_loop(
     _mixer: SharedMixer,
     ft8_pcm_tx: std::sync::mpsc::SyncSender<Vec<f32>>,
 ) {
-    // Crash-loop / stuck-recovery guard. Reported live: after the IC-7300's
+    // Crash-loop / stuck-recovery guard. After the IC-7300's
     // USB Audio CODEC disappeared and reappeared (radio power loss), the
     // in-process reopen below (triggered by the staleness/error detection
     // in run_rx_thread) kept "succeeding" — device opened, frames encoded
@@ -116,7 +116,7 @@ pub async fn run_audio_loop(
 
         // std::sync::mpsc — działa poprawnie między std thread a tokio.
         // Kanal Opus (odsluch na zywo): MALY bufor = niska latencja. 12 ramek
-        // x 20ms = 240ms max (limit Toma 200-300ms). Wiekszy bufor psulby
+        // x 20ms = 240ms max (cel: 200-300ms). Wiekszy bufor psulby
         // latencje; wolimy zgubic ramke (liczona) niz opoznic odsluch.
         let (pcm_tx, pcm_rx) = std::sync::mpsc::sync_channel::<Vec<f32>>(12);
         let tx2 = tx.clone();
@@ -230,7 +230,7 @@ fn run_rx_thread(
 ) -> Result<(), Box<dyn std::error::Error>> {
     let host = cpal::default_host();
 
-    // FIX: reported live — right after the IC-7300's USB Audio CODEC comes
+    // FIX: right after the IC-7300's USB Audio CODEC comes
     // back from a power cycle, Windows can take a couple seconds to finish
     // re-enumerating it. The old code did ONE lookup by name and silently
     // fell back to host.default_input_device() if not found instantly -
@@ -308,7 +308,7 @@ fn run_rx_thread(
     let resample_ratio = OPUS_RATE as f64 / actual_rate as f64;
     let pcm_tx2 = pcm_tx.clone();
 
-    // FIX: reported live — after the IC-7300 loses power (its built-in USB
+    // FIX: after the IC-7300 loses power (its built-in USB
     // Audio CODEC vanishes with it) and comes back, CI-V and even the
     // Python-side audio_stream.py capture both self-heal correctly, but
     // this WASAPI RX stream stayed permanently silent until the whole

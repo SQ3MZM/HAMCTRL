@@ -110,10 +110,7 @@ const PREFIX_LOC = {
 };
 
 // ── Fallback: country-center coordinates, keyed by the SAME country names
-// dxcc.js's DXCC_TABLE already resolves (2026-10-20, live report: tried
-// "5W" (Samoa) and "7T" (Algeria), got no hint at all - PREFIX_LOC above
-// is deliberately small, "most common in European traffic + major DX",
-// so plenty of real prefixes just aren't in it). Rather than hand-typing
+// dxcc.js's DXCC_TABLE already resolves. Rather than hand-typing
 // another ~150 prefix->coords entries here (duplicating dxcc.js's own,
 // already-maintained prefix->country table and its compound-callsign
 // handling), this looks up window.DXCC.lookup(call)'s country NAME and

@@ -38,7 +38,7 @@ FEATURES = [
      "group": "vfo", "backend": "both", "enabled_default": True},
 
     # REMOVED (2026-10-18): "rit" (RIT/XIT) - setting Hz gave NG on the
-    # live radio, no fix found, removed end-to-end per user decision.
+    # live radio, no fix found, removed end-to-end.
 
     # ── TX / PTT ────────────────────────────────────────────────────────────
     {"id": "ptt",       "label": "PTT (nadawanie)", "icon": "🎙️",

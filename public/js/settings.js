@@ -360,8 +360,7 @@ async function saveRig(id) {
   // ALSO get written here into the per-rig object, a second, dead copy
   // nothing ever read back - it just meant this button and the CW Keyer
   // button could silently overwrite each other's idea of the current
-  // port/line depending on which was clicked last (reported live
-  // 2026-08-26 as "radio config lost its settings").
+  // port/line depending on which was clicked last.
   // Update the cache
   const idx = _rigs.findIndex(r => r.id === id);
   if (idx >= 0) _rigs[idx] = { ..._rigs[idx], ...body };
@@ -461,11 +460,11 @@ async function toggleAudio(on) {
       });
       const res = await r.json();
       if (!res.ok) {
-        UI.showToast('✗ Nie udalo sie uruchomic audio RX na serwerze', 'error');
+        UI.showToast(I18n.t('au_err_server'), 'error');
         console.error('[audio] /api/audio/rx/start nieudane:', res);
       }
     } catch (e) {
-      UI.showToast('✗ Blad uruchamiania audio RX', 'error');
+      UI.showToast(I18n.t('au_err_start'), 'error');
       console.error('[audio] /api/audio/rx/start blad:', e);
     }
   } else {
@@ -474,11 +473,11 @@ async function toggleAudio(on) {
   await WS.enableAudio(on, rxDevice);
   const btn = document.getElementById('audio-toggle-btn');
   if (on) {
-    UI.showToast('Włączono audio RX' + (rxDevice ? ': ' + rxDevice.slice(0,25) : ''));
-    if (btn) { btn.textContent = '🔇 Wyłącz audio'; btn.style.color='var(--green)'; }
+    UI.showToast(I18n.t('au_on') + (rxDevice ? ': ' + rxDevice.slice(0,25) : ''));
+    if (btn) { btn.textContent = I18n.t('au_btn_off'); btn.style.color='var(--green)'; }
   } else {
-    UI.showToast('Audio wyłączone');
-    if (btn) { btn.textContent = '🔊 Włącz audio RX'; btn.style.color=''; }
+    UI.showToast(I18n.t('au_off'));
+    if (btn) { btn.textContent = I18n.t('au_btn_on'); btn.style.color=''; }
   }
 }
 
