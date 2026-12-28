@@ -24,11 +24,16 @@ person transmits at a time.
 |---|---|
 | ![Radio panel](docs/screenshots/radio.jpg) | ![FT8 panel](docs/screenshots/ft8.jpg) |
 
+| RTTY in a contest | Contest log |
+|---|---|
+| ![RTTY panel](docs/screenshots/digi.jpg) | ![Contest log](docs/screenshots/contest.jpg) |
+
 | QSO log |
 |---|
 | ![QSO log](docs/screenshots/qsolog.jpg) |
 
-*(Live session with a real IC-7300 connected — current UI as of October 2026.)*
+*(Radio control and FT8/FT4: live session with an IC-7300, October 2026, an
+earlier version of the UI. The others: v2.0.21, simulated radio and sample data.)*
 
 ### Features
 
@@ -151,11 +156,17 @@ systemowi blokady/przejęcia TRX, tak że nadaje zawsze tylko jedna osoba.
 |---|---|
 | ![Panel radia](docs/screenshots/radio.jpg) | ![Panel FT8](docs/screenshots/ft8.jpg) |
 
+| RTTY w zawodach | Log zawodów |
+|---|---|
+| ![Panel RTTY](docs/screenshots/digi.jpg) | ![Log zawodów](docs/screenshots/contest.jpg) |
+
 | Log QSO |
 |---|
 | ![Log QSO](docs/screenshots/qsolog.jpg) |
 
-*(Żywa sesja z podłączonym IC-7300 — aktualny interfejs, październik 2026.)*
+*(Sterowanie radiem i FT8/FT4: żywa sesja z IC-7300, październik 2026,
+wcześniejsza wersja interfejsu. Pozostałe: v2.0.21, radio symulowane i dane
+przykładowe.)*
 
 ### Funkcje
 
