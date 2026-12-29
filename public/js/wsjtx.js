@@ -29,7 +29,7 @@ async function _loadWorkedCalls() {
   window.NewOnes?.load();   // the new-country badges come from the same log
   try {
     const token = localStorage.getItem('token') || '';
-    const r = await fetch('/api/qsolog/calls', {
+    const r = await fetch('/api/qsolog/calls?mine=1', {
       headers: token ? {'Authorization': `Bearer ${token}`} : {}
     });
     const d = await r.json();
@@ -212,7 +212,7 @@ function _updateClock() {
   // face halfway, visibly out of sync with the progress bar right below
   // it. Now shares periodLen/totalSec/cycleSec with the progress bar logic
   // that follows, instead of computing its own fixed-15s s/frac.
-  const periodLen = _status.mode === 'FT4' ? 7.5 : 15.0;
+  const periodLen = _decodeMode === 'FT4' ? 7.5 : 15.0;
   const totalSec  = now.getUTCSeconds() + ms / 1000;
   const cycleSec  = totalSec % periodLen;
   const frac = cycleSec / periodLen;
@@ -249,7 +249,7 @@ function _updateClock() {
   if (cycleTime) cycleTime.textContent = `${cycleSec.toFixed(1)}s / ${periodLen.toFixed(1)}s`;
 
   const cycleType = document.getElementById('wj-cycle-type');
-  if (cycleType) cycleType.textContent = `${_status.mode || 'FT8'} (${periodLen.toFixed(1)}s)`;
+  if (cycleType) cycleType.textContent = `${_decodeMode} (${periodLen.toFixed(1)}s)`;
 
   const phaseEl = document.getElementById('wj-cycle-phase');
   if (phaseEl) {
@@ -524,8 +524,7 @@ function tuneToBand(hzStr) {
   // re-verifies it anyway.
   const lock  = window.AppState?.radio_lock;
   const myUid = String(window.AppState?.my_uid || window.CurrentUser?.id || '');
-  const role  = window.CurrentUser?.role;
-  if (role !== 'admin' && (!lock?.locked || String(lock.user_id) !== myUid)) {
+  if (!lock?.locked || String(lock.user_id) !== myUid) {
     window.UI?.radioBlockedToast?.();
     return;
   }
@@ -804,6 +803,7 @@ function _onRxStatus(msg) {
 function _onAutoQsoStatus(msg) {
   if (msg.state !== undefined) _autoQsoState = msg.state;
   if (msg.partner !== undefined) {
+    if (msg.partner !== _autoQsoPartner) _frozenRstSent = _frozenRstRcvd = null;
     _autoQsoPartner = msg.partner;
     // The automation auto-starting a QSO on its own (a
     // direct call while idle, see "Auto-starting QSO" in webapp.py - no
@@ -1264,7 +1264,7 @@ function _decodeRowHtml(d, idx) {
     <span class="wj-d-snr">${snr}</span>
     <span class="wj-d-dt">${dt}</span>
     <span class="wj-d-freq">${d.deltaFreq}</span>
-    <span class="wj-d-msg">${txMark}${d.mode&&!d.is_tx?d.mode+' ':''}${_esc(d.message)}</span>
+    <span class="wj-d-msg">${txMark}${d.mode&&!d.is_tx?`<span class="wj-d-mode">${d.mode} </span>`:''}${_esc(d.message)}</span>
     <span class="wj-d-grid">${grid}</span>
     <span class="wj-d-country">${country}</span>
   </div>`;
@@ -1469,7 +1469,7 @@ function _selectRow(el, idx) {
   // that's NOT a real partner callsign and shouldn't start the automation.
   const upperMsg = (d.message||'').toUpperCase();
   const isCq = upperMsg.startsWith('CQ ');
-  const isDirectToMe = _myCall && upperMsg.startsWith(_myCall.toUpperCase() + ' ');
+  const isDirectToMe = _myCall && upperMsg.replace(/[<>]/g, '').startsWith(_myCall.toUpperCase() + ' ');
   const autoOk = !d.msgType || d.msgType === 'std' || d.msgType === 'nonstd' || d.msgType === 'dxped';
   // Clicking ANY row of a station (e.g. its exchange with someone else)
   // also starts the automation, like a double-click in WSJT-X. If that
@@ -1485,7 +1485,7 @@ function _selectRow(el, idx) {
       const o = _decodes[i];
       if (o.is_tx) continue;
       if (nowS && o.recvEpoch && nowS - o.recvEpoch > 180) break;
-      const om = (o.message || '').toUpperCase();
+      const om = (o.message || '').toUpperCase().replace(/[<>]/g, '');
       if (om.startsWith(mine) && _extractCall(om) === call) {
         // A closing RR73/RRR/73 means that QSO is already over - don't
         // replay it (it would log a duplicate), just call the station anew.
@@ -1758,9 +1758,10 @@ function rotorManualSubmit() {
 // source available.
 function _macro3Report() {
   if (_autoQsoState && _autoQsoState !== 'IDLE') {
-    return _frozenRstSent || '+00';
+    if (_frozenRstSent) return _frozenRstSent;
   }
-  const snr = _lastDxSnr != null ? _lastDxSnr : 0;
+  const heard = _autoQsoPartner && _findLatestDecodeFrom(_autoQsoPartner.toUpperCase());
+  const snr = heard ? heard.snr : _lastDxSnr != null ? _lastDxSnr : 0;
   const sign = snr >= 0 ? '+' : '-';
   return sign + String(Math.abs(snr)).padStart(2, '0');
 }
@@ -2028,7 +2029,7 @@ async function addLog() {
     });
     const d = await r.json();
     if (d.ok) {
-      window.UI?.showToast(I18n.t('wj_toast_qso_logged').replace('{call}', call));
+      window.UI?.showToast(I18n.t(d.duplicate ? 'log_already' : 'wj_toast_qso_logged').replace('{call}', call));
       // Add IMMEDIATELY to _workedCalls (instead of waiting for the 60s
       // poll) — otherwise the same station would look unworked in Band
       // Activity for a while longer (see the identical comment in
@@ -2127,7 +2128,7 @@ function _onWsjtxQsoLogged(d) {
       ...(token ? {'Authorization': `Bearer ${token}`} : {}) },
     body: JSON.stringify(qso),
   }).then(r => r.json()).then(res => {
-    if (res.ok) {
+    if (res.ok && !res.duplicate) {
       window.UI?.showToast(I18n.t('wj_toast_qso_logged_full').replace('{call}', qso.call).replace('{band}', qso.band).replace('{mode}', qso.mode));
       // Refresh the table if we're on the LOG page
       if (document.getElementById('page-log')?.classList.contains('active')) {
@@ -2141,6 +2142,7 @@ function _onWsjtxQsoLogged(d) {
 window.FT8Timer = (() => {
   let _durationMs  = 6 * 60 * 1000;  // 6 min by default
   let _remaining   = 0;
+  let _last        = 0;      // when _remaining was last counted: a hidden tab ticks once a minute
   let _interval    = null;
   let _active      = false;
   let _userCanEdit = false;
@@ -2169,6 +2171,7 @@ window.FT8Timer = (() => {
     _active     = true;
     _warnShown  = false;
     _expired    = false;
+    _last       = Date.now();
     _tick();
     clearInterval(_interval);
     _interval = setInterval(_tick, 1000);
@@ -2201,6 +2204,7 @@ window.FT8Timer = (() => {
     _remaining  = _durationMs;
     _warnShown  = false;
     _active     = true;
+    _last       = Date.now();
     clearInterval(_interval);
     _interval = setInterval(_tick, 1000);
     const btn = document.getElementById('ft8-timer-confirm');
@@ -2220,6 +2224,7 @@ window.FT8Timer = (() => {
     // timer is actually active (armed while FT8 RX is running) - see
     // toggleOwnRx.
     if (_active) {
+      _last = Date.now();
       _remaining = _durationMs;
       _warnShown = false;
       const btn = document.getElementById('ft8-timer-confirm');
@@ -2227,12 +2232,22 @@ window.FT8Timer = (() => {
     }
   }
 
+  // Only the TRX holder's page counts: somebody watching has nothing to guard,
+  // and their timer must not stop the holder's transmission.
+  const _holder = () => {
+    const l = window.AppState?.radio_lock, me = window.AppState?.my_uid || window.CurrentUser?.id;
+    return !!l?.locked && String(l.user_id) === String(me);
+  };
+
   function _tick() {
     if (!_active) return;
-    _remaining -= 1000;
+    const passed = Date.now() - _last;
+    _last = Date.now();
+    if (!_holder()) { _remaining = _durationMs; _warnShown = false; _updateDisplay(); return; }
+    _remaining -= passed;
 
     // Warning at 1 min remaining
-    if (_remaining <= 60000 && !_warnShown) {
+    if (_remaining <= 60000 && _remaining > 0 && !_warnShown) {
       _warnShown = true;
       window.UI?.showToast(I18n.t('wj_toast_timer_warning'), 'error');
       // Show the confirm button
@@ -2321,6 +2336,9 @@ const _hound = {
   reportFreq:     0,        // Hz — currently in use (may be shifted after a retry)
   attempts:       0,        // how many times we sent R+rpt in this QSO (UI/freq-shift only)
   foxReport:      '',       // report from the Fox, e.g. "-13"
+  myReport:       '',       // our measured report of the Fox: this one is sent
+  paused:         0,        // step to go back to after the operator's confirmation
+  band:           '',       // band Hound was started on
   timer:          null,     // 2-minute operator-presence confirmation timer
   cycleTimer:     null,     // timer checking whether TX needs to be retried (no reply from the Fox)
   lastConfirm:    0,        // time of the last operator confirmation
@@ -2379,6 +2397,8 @@ function toggleHound(enabled) {
     }
     _hound.foxCall    = foxCall;
     _hound.step       = 1;
+    _hound.paused     = 0;
+    _hound.band       = _houndBand();
     _hound.attempts   = 0;
     // Set when the Fox FIRST actually replies to us (step 1->3 below) -
     // used as TIME_ON for the auto-logged QSO, matching the main auto-QSO
@@ -2415,6 +2435,8 @@ function toggleHound(enabled) {
 }
 
 function houndStop() {
+  // A message still waiting for its window must not go out after the end
+  if (_hound.active) window.WS?.send({ type: 'ft8_tx_stop', hound: true });
   _hound.active  = false;
   _hound.step    = 0;
   _hound.attempts = 0;
@@ -2441,13 +2463,20 @@ function houndConfirm() {
   _hound.lastConfirm = Date.now();
   const btn = document.getElementById('wj-hound-confirm-btn');
   if (btn) btn.style.display = 'none';
+  if (_hound.active && _hound.step === 0) {      // go on where it stopped
+    _hound.step = _hound.paused || 1;
+    _hound.lastTxAt = 0;
+    _houndUpdateUI();
+    _houndCycleCheck();
+  }
 }
 
 function _houndCheckConfirm() {
-  if (!_hound.active) return;
+  if (!_hound.active || _hound.step === 0) return;
   const elapsed = Date.now() - _hound.lastConfirm;
   if (elapsed > 120000) {  // 2 minutes
     window.UI?.showToast(I18n.t('wj_toast_hound_confirm'), 'error');
+    _hound.paused = _hound.step;
     _hound.step = 0;
     _houndUpdateUI();
     // FIX (live-seen 2026-09-02): this toast used to fire every 30s with
@@ -2464,6 +2493,7 @@ function _houndCheckConfirm() {
 // (step 1: same freq, step 3: R+rpt with a shifted freq, see _houndShiftedFreq).
 function _houndCycleCheck() {
   if (!_hound.active) return;
+  if (_houndBand() !== _hound.band) { houndStop(); return; }   // the Fox stayed on the other band
   const elapsed = Date.now() - _hound.lastTxAt;
   if (elapsed < _houndCycleMs() - 500) return;
   if (_hound.step === 1) {
@@ -2502,6 +2532,7 @@ function _houndOnDecode(decoded) {
     }
     if (call2 === my && _hound.step === 1) {
       _hound.foxReport      = decoded.report_or_grid || '';
+      _hound.myReport       = _houndReport(decoded.snr);
       _hound.reportBaseFreq = decoded.deltaFreq || 400;
       _hound.reportFreq     = _hound.reportBaseFreq;
       _hound.step           = 3;
@@ -2530,6 +2561,7 @@ function _houndOnDecode(decoded) {
   // Step 1: the Fox replies to our CQ with an SNR report -> we send R+rpt
   if (_hound.step === 1 && /^[+-]\d{1,2}$/.test(tail)) {
     _hound.foxReport      = tail;
+    _hound.myReport       = _houndReport(decoded.snr);
     _hound.reportBaseFreq = decoded.deltaFreq || 400; // the freq the Fox called US on
     _hound.reportFreq     = _hound.reportBaseFreq;
     _hound.step           = 3;
@@ -2557,6 +2589,13 @@ function _houndOnDecode(decoded) {
   }
 }
 
+function _houndReport(snr) {
+  const n = Math.max(-30, Math.min(49, Math.round(snr || 0)));
+  return (n < 0 ? '-' : '+') + String(Math.abs(n)).padStart(2, '0');
+}
+
+function _houndBand() { return window.UI?.getBandName ? window.UI.getBandName(S.freq) : ''; }
+
 function _houndStartCalling() {
   if (!_hound.active || _hound.step !== 1) return;
   // TX1: "KH1/KH7Z SP3GSK KO02" on freq 1000-4000 Hz. The spec doesn't
@@ -2583,7 +2622,7 @@ function _houndSendReport() {
   _hound.reportFreq = _houndShiftedFreq(_hound.reportBaseFreq, _hound.attempts);
   _hound.lastTxAt = Date.now();
   _houndUpdateUI();
-  _houndSendMsg(_hound.foxCall, _myCall, `R${_hound.foxReport}`, false, _hound.reportFreq);
+  _houndSendMsg(_hound.foxCall, _myCall, `R${_hound.myReport}`, false, _hound.reportFreq);
 }
 
 function _houndQSOComplete() {
@@ -2600,19 +2639,19 @@ function _houndAutoLog(foxCall) {
   const rstEl  = document.getElementById('qlog-rst-s');
   const rstREl = document.getElementById('qlog-rst-r');
   if (callEl) callEl.value = foxCall;
-  if (rstEl)  rstEl.value  = _hound.foxReport || '-99';
-  if (rstREl) rstREl.value = _hound.foxReport || '-99';
+  if (rstEl)  rstEl.value  = _hound.myReport;
+  if (rstREl) rstREl.value = _hound.foxReport;
   // TIME_ON anchored to the Fox's FIRST reply (_hound.firstContactAt),
   // not to right now (when RR73 completes the QSO) - matches the main
   // auto-QSO engine's logging convention (qso_engine.py's
   // first_contact_at). Falls back to "now" only if that was somehow
   // never set (shouldn't happen - QSO completion implies step 3 already
   // ran, which always sets it).
-  let overrides = {};
+  let overrides = { mode: _decodeMode };
   if (_hound.firstContactAt) {
     const d = new Date(_hound.firstContactAt);
     const pad = n => String(n).padStart(2, '0');
-    overrides = { time_on: `${pad(d.getUTCHours())}${pad(d.getUTCMinutes())}${pad(d.getUTCSeconds())}` };
+    overrides = { mode: _decodeMode, time_on: `${pad(d.getUTCHours())}${pad(d.getUTCMinutes())}${pad(d.getUTCSeconds())}` };
   }
   window.QSOLog?.quickLog?.(overrides);
 }
@@ -2721,7 +2760,7 @@ window.WSJTX = {
   setTxFreqManual, setRxFreqManual, rxEqTx, txEqRx,
   _selectRow, addLog, exportAdif,
   toggleHound, houndStop, houndConfirm,
-  skipAutoQso,
+  skipAutoQso, countryFor: _countryForCall,
   startTune, autoLevel,
 };
 

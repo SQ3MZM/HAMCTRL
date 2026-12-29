@@ -7,36 +7,44 @@
 'use strict';
 
 // ── Check session ───────────────────────────────────────────────────────────
+function _toLogin() {
+  localStorage.removeItem('token');
+  sessionStorage.removeItem('ham_token');
+  location.replace('/login.html');
+}
+
+// The user, null = not logged in; throws when the server can't be asked now.
+async function _me() {
+  const token = localStorage.getItem('token') || sessionStorage.getItem('ham_token');
+  if (!token) return null;
+  const r = await fetch('/api/auth/me', { headers: { 'Authorization': 'Bearer ' + token } });
+  if (r.ok) return (await r.json()).user;
+  if (r.status >= 500 || r.status === 429) throw new Error('HTTP ' + r.status);
+  return null;
+}
+
 async function checkSession() {
-  try {
-    const token = localStorage.getItem('token') || sessionStorage.getItem('ham_token');
-    if (!token) {
-      location.replace('/login.html');
-      return null;
-    }
-    const r = await fetch('/api/auth/me', {
-      headers: { 'Authorization': 'Bearer ' + token }
-    });
-    if (!r.ok) {
-      localStorage.removeItem('token');
-      sessionStorage.removeItem('ham_token');
-      location.replace('/login.html');
-      return null;
-    }
-    const data = await r.json();
-    window.CurrentUser = data.user;
-    if (window.AppState) {
-      window.AppState.role     = data.user.role;
-      window.AppState.callsign = data.user.callsign || data.user.username;
-      window.AppState.my_uid   = data.user.id;
-    }
-    applyPermissions(data.user);
-    window.dispatchEvent(new CustomEvent('app:ready', {detail: data.user}));
-    return data.user;
-  } catch(e) {
-    location.replace('/login.html');
-    return null;
+  let user;
+  for (;;) {
+    // No network for a moment is no reason to log anybody out
+    try { user = await _me(); break; }
+    catch (e) { await new Promise(res => setTimeout(res, 3000)); }
   }
+  if (!user) { _toLogin(); return null; }
+  window.CurrentUser = user;
+  if (window.AppState) {
+    window.AppState.role     = user.role;
+    window.AppState.callsign = user.callsign || user.username;
+    window.AppState.my_uid   = user.id;
+  }
+  applyPermissions(user);
+  window.dispatchEvent(new CustomEvent('app:ready', {detail: user}));
+  return user;
+}
+
+// The link to the server was refused or closed: is the login still valid?
+async function recheck() {
+  try { if (!await _me()) _toLogin(); } catch (e) { /* no network - keep trying to connect */ }
 }
 
 // Mirrors admin.js's DEFAULT_PERMS and webapp.py's _has_perm fallback -
@@ -176,6 +184,7 @@ function applyPermissions(user) {
 
   const internetTab = document.getElementById('tab-internet');
   if (internetTab) internetTab.style.display = isAdmin ? '' : 'none';
+  window.dispatchEvent(new Event('app:permissions'));
 }
 
 // Allow re-applying permissions (e.g. after an admin change)
@@ -207,7 +216,7 @@ window.fetch = function(url, opts = {}) {
 };
 
 // ── Export ───────────────────────────────────────────────────────────────────
-window.Auth = { checkSession, logout, applyPermissions, reapplyPermissions };
+window.Auth = { checkSession, recheck, logout, applyPermissions, reapplyPermissions };
 
 // Auto-check the session on load
 document.addEventListener('DOMContentLoaded', () => checkSession());

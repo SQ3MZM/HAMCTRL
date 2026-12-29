@@ -26,7 +26,7 @@
 ; (to inny numer niz znacznik [build] BUILD-YYYY-MM-DD-... w logu startowym,
 ; ktory zmienia sie prawie na kazdy commit i sluzy do potwierdzenia ze EXE
 ; spakowal najnowszy kod - nie do publicznego wersjonowania).
-#define AppVersion "2.0.21"
+#define AppVersion "2.0.22"
 #define AppPublisher "Franek (Claude.ai) & SQ3MZM Tom"
 #define AppExeName "HAM-RADIO-CTRL.exe"
 #define AppURL "https://github.com/SQ3MZM/HAMCTRL"
@@ -60,9 +60,9 @@ Name: "english"; MessagesFile: "compiler:Default.isl"
 
 [Tasks]
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked
-; Auto-odnawianie certyfikatu Let's Encrypt co 60 dni (zalecane dla serwera
+; Auto-odnawianie certyfikatu Let's Encrypt (zalecane dla serwera
 ; dzialajacego 24/7 ze zdalnym dostepem). Domyslnie WLACZONE.
-Name: "autocert"; Description: "Automatyczne odnawianie certyfikatu Let's Encrypt (co 60 dni, w tle)"; GroupDescription: "Zdalny dostep:"
+Name: "autocert"; Description: "Automatyczne odnawianie certyfikatu Let's Encrypt (sprawdzane codziennie, w tle)"; GroupDescription: "Zdalny dostep:"
 
 [Files]
 ; Glowny EXE (spakowany serwer). Sciezka wzgledna - popraw jesli EXE gdzie indziej.
@@ -88,6 +88,7 @@ Name: "{autodesktop}\HAM RADIO CTRL"; Filename: "{app}\{#AppExeName}"; Tasks: de
 ; Regula firewall (raz przy instalacji) - pozwala na nasluch portow serwera,
 ; zeby Defender nie pytal o dostep do sieci przy KAZDYM uruchomieniu.
 ; Obejmuje porty: 8000/8001 (HTTP/HTTPS), 9400-9444 (audio/FT8), 2238 (WSJT-X).
+Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall delete rule name=""HAM RADIO CTRL"""; Flags: runhidden waituntilterminated
 Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall add rule name=""HAM RADIO CTRL"" dir=in action=allow program=""{app}\{#AppExeName}"" enable=yes profile=any"; Flags: runhidden waituntilterminated; StatusMsg: "Konfiguracja zapory sieciowej..."
 ; Osobna regula PORTOWA dla ham_audio.exe. Ten plik jest spakowany w bundlu
 ; PyInstaller i rozpakowywany przy KAZDYM starcie do losowej sciezki _MEIPASS,
@@ -96,18 +97,22 @@ Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall add rule name=""H
 ; slucha tylko na 127.0.0.1 i nie potrzebuje reguly)
 ; dziala niezaleznie od sciezki pliku. Port 9444 to polaczenie wychodzace do
 ; Pythona - nie wymaga reguly wejsciowej.
+Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall delete rule name=""HAM RADIO CTRL Audio"""; Flags: runhidden waituntilterminated
 Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall add rule name=""HAM RADIO CTRL Audio"" dir=in action=allow protocol=TCP localport=9401,9443 enable=yes profile=any"; Flags: runhidden waituntilterminated; StatusMsg: "Konfiguracja zapory (audio)..."
 ; Zadanie w Harmonogramie: automatyczne odnawianie certyfikatu Let's Encrypt.
 ; Ustawienia zadania: (1) zadanie dziala jako SYSTEM, ktorego %APPDATA% to profil
 ; systemowy - bez --data nie widzialo konfiguracji DuckDNS i konczylo od razu;
 ; teraz dostaje folder danych uzytkownika, ktory instalowal. (2) uruchamiane
-; CO TYDZIEN zamiast co 60 dni - --gen-cert samo sprawdza date i odnawia
-; dopiero gdy zostalo mniej niz 30 dni, wiec cotygodniowy start nic nie kosztuje,
+; CODZIENNIE - --gen-cert samo sprawdza date i odnawia
+; dopiero gdy zostalo mniej niz 30 dni, wiec codzienny start nic nie kosztuje,
 ; a jedno nieudane podejscie nie oznacza juz wygasniecia. Uruchamia --gen-cert
 ; z najwyzszymi uprawnieniami (win-acme wymaga admina), w tle. Serwer sam
 ; podchwyci nowy cert przez hot-reload (bez restartu). PELNA bezobslugowosc.
 ; Uruchamiane tylko jesli user wybral zadanie autocert (domyslnie tak).
-Filename: "{sys}\schtasks.exe"; Parameters: "/Create /TN ""HAMCTRL Cert Renewal"" /TR ""\""{app}\{#AppExeName}\"" --gen-cert --data \""{userappdata}\HAMCTRL\"""" /SC WEEKLY /RL HIGHEST /F /RU SYSTEM"; Flags: runhidden waituntilterminated; StatusMsg: "Konfiguracja auto-odnawiania certyfikatu..."; Tasks: autocert
+Filename: "{sys}\schtasks.exe"; Parameters: "/Create /TN ""HAMCTRL Cert Renewal"" /TR ""\""{app}\{#AppExeName}\"" --gen-cert --data \""{userappdata}\HAMCTRL\"""" /SC DAILY /RL HIGHEST /F /RU SYSTEM"; Flags: runhidden waituntilterminated; StatusMsg: "Konfiguracja auto-odnawiania certyfikatu..."; Tasks: autocert
+; Ustawienia, ktorych schtasks nie umie: start pominiety przy wylaczonym
+; komputerze jest nadrabiany, praca takze na baterii, limit 1 h.
+Filename: "{sys}\WindowsPowerShell\v1.0\powershell.exe"; Parameters: "-NoProfile -ExecutionPolicy Bypass -Command ""Set-ScheduledTask -TaskName 'HAMCTRL Cert Renewal' -Settings (New-ScheduledTaskSettingsSet -StartWhenAvailable -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit (New-TimeSpan -Hours 1))"""; Flags: runhidden waituntilterminated; StatusMsg: "Konfiguracja auto-odnawiania certyfikatu..."; Tasks: autocert
 ; Auto-uruchomienie po instalacji USUNIETE celowo. Powodowalo blad 740
 ; (niezgodnosc kontekstu elevacji: instalator dziala jako admin, aplikacja
 ; jako asInvoker). Na roznych maszynach klubowych bylo zawodne. User uruchamia
@@ -190,6 +195,9 @@ var
   Code: Integer;
 begin
   Result := '';
+  // The certificate task runs the same EXE: end it first, the server is not touched
+  Exec(ExpandConstant('{sys}\schtasks.exe'), '/End /TN "HAMCTRL Cert Renewal"',
+    '', SW_HIDE, ewWaitUntilTerminated, Code);
   if not AppRunning() then
     Exit;
   if SuppressibleMsgBox(CustomMessage('AppRunning'), mbConfirmation, MB_YESNO, IDYES) <> IDYES then

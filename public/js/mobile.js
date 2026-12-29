@@ -31,7 +31,7 @@ const S = {
   connected: false,
   freq: 0, mode: '', bandwidth: 0,
   freqB: 0, vfo: 'VFOA', split: false,
-  sMeter: 0, pwr: 0, swr: 0, alc: 0,
+  sMeter: 0, pwr: null, swr: null, alc: null,
   ptt: false,
   lock: { locked: false, user_id: null, username: '', callsign: '' },
   allBands: {}, enabledBands: [],
@@ -57,16 +57,36 @@ function iHaveLock() { return S.lock.locked && S.lock.user_id === myUid(); }
 function _syncLockToAppState() {
   window.AppState.radio_lock = { ...S.lock };
 }
-function isAdmin() { return window.CurrentUser?.role === 'admin'; }
-function canControl() { return iHaveLock() || isAdmin(); }
+function canControl() { return iHaveLock(); }
+
+function setLock(m) {
+  S.lock = { locked: !!m.locked, user_id: m.user_id, username: m.username, callsign: m.callsign };
+  _syncLockToAppState();
+  renderLock(); renderLockedControls();
+  // Microphone in readiness while this phone holds the TRX.
+  window.MobileAudio?.setWarm?.(iHaveLock());
+  keepAwake();
+}
+
+// Own frequency change. For a second the server may still report the old one.
+let _freqSetAt = 0, _askFreqTimer = null;
+function sendFreq(hz) {
+  _freqSetAt = Date.now();
+  wsSend({ type: 'freq', freq: hz });
+}
+function askFreqLater() {
+  clearTimeout(_askFreqTimer);
+  const left = 1050 - (Date.now() - _freqSetAt);
+  _askFreqTimer = setTimeout(() => left > 0 ? askFreqLater() : wsSend({ type: 'freq_get' }), Math.max(0, left));
+}
 
 // Same precision/grouping as desktop's fmtFreq (ui.js) — 5 MHz decimals =
 // 10 Hz resolution, matching the drag strip's own send granularity below.
 function fmtFreq(hz) {
-  if (!hz) return '-.---.-- MHz';
+  if (!hz) return '-.---.--';
   const s = (hz / 1e6).toFixed(5);
   const [i, d] = s.split('.');
-  return `${i}.${d.slice(0, 3)}.${d.slice(3)} MHz`;
+  return `${i}.${d.slice(0, 3)}.${d.slice(3)}`;
 }
 
 // Queueing fix - same reasoning as ui.js's showToast (desktop), kept in
@@ -148,6 +168,38 @@ window.UI._confirmModalSubmit = _confirmModalSubmit;
 window.UI._confirmModalCancel = _confirmModalCancel;
 
 // ── WebSocket ────────────────────────────────────────────────────────────────
+// A phone changing network keeps a dead link "open" for minutes. The server
+// answers a ping at once, so 8 s without an answer means the link is gone.
+let _lastMsg = 0, _probeAt = 0, _wasOpen = false;
+function checkLink() {
+  if (!ws || ws.readyState === WebSocket.CONNECTING) return;
+  if (ws.readyState === WebSocket.OPEN) {
+    // A page in the background is asked only once a minute, hence the probe.
+    const now = Date.now();
+    if (_probeAt <= _lastMsg) {
+      if (now - _lastMsg > 4000) { _probeAt = now; ws.send('{"type":"ping"}'); }
+      return;
+    }
+    if (now - _probeAt < 8000) return;
+  }
+  ws.onclose = ws.onmessage = null;
+  try { ws.close(); } catch (e) {}
+  S.connected = false;
+  updateConnUI();
+  connect();
+}
+setInterval(checkLink, 5000);
+window.addEventListener('online', checkLink);
+document.addEventListener('visibilitychange', () => { if (!document.hidden) { checkLink(); keepAwake(); } });
+
+// The screen stays on while this phone holds the radio.
+let _wake = null;
+async function keepAwake() {
+  if (!iHaveLock()) { _wake?.release().catch(() => {}); _wake = null; return; }
+  if (!navigator.wakeLock || document.hidden || (_wake && !_wake.released)) return;
+  try { _wake = await navigator.wakeLock.request('screen'); } catch (e) { /* battery saver */ }
+}
+
 function connect() {
   if (reconnectTimer) { clearTimeout(reconnectTimer); reconnectTimer = null; }
   const proto = location.protocol === 'https:' ? 'wss' : 'ws';
@@ -157,16 +209,22 @@ function connect() {
 
   ws.onopen = () => {
     S.connected = true;
+    _lastMsg = Date.now();
     updateConnUI();
     ws.send(JSON.stringify({ type: 'subscribe', channels: ['ft8'] }));
+    window.MobileAudio?.onLinkUp?.(_wasOpen);
+    if (_wasOpen) loadLog();
+    _wasOpen = true;
   };
   ws.onclose = () => {
     S.connected = false;
     updateConnUI();
     reconnectTimer = setTimeout(connect, 3000);
+    window.Auth?.recheck?.();
   };
   ws.onerror = () => {};
   ws.onmessage = (e) => {
+    _lastMsg = Date.now();
     if (typeof e.data !== 'string') return; // ignore any binary (audio) frames — never enabled, but be defensive
     let msg;
     try { msg = SrvMsg.tr(JSON.parse(e.data)); } catch (err) { return; }
@@ -174,6 +232,7 @@ function connect() {
     // Reuse desktop's own FT8/CW logic verbatim (see file header) instead
     // of a parallel implementation here.
     try { window.WSJTX?.handleWS?.(msg); } catch (err) { console.warn('[mobile] WSJTX.handleWS error:', err); }
+    try { window.MobileFT8?.onMessage?.(msg); } catch (err) { console.warn('[mobile] MobileFT8 error:', err); }
     try { window.CW?.handleWS?.(msg); } catch (err) { console.warn('[mobile] CW.handleWS error:', err); }
     try { window.RotW?.handleWS?.(msg); } catch (err) { console.warn('[mobile] RotW.handleWS error:', err); }
     try { forwardToRadioFunctions(msg); } catch (err) { console.warn('[mobile] RadioFunctions forward error:', err); }
@@ -219,7 +278,10 @@ function _pttKeep(on) {
 }
 function wsSend(obj) {
   if (obj && obj.type === 'ptt') _pttKeep(!!obj.ptt);
-  if (ws && ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify(obj));
+  window.MobileFT8?.onSend?.(obj);
+  if (!ws || ws.readyState !== WebSocket.OPEN) return false;
+  ws.send(JSON.stringify(obj));
+  return true;
 }
 // Installs the REAL sender for wsjtx.js/cw.js's bare `WS.send(...)` calls —
 // mobile.html pre-declares a no-op placeholder so nothing throws before
@@ -240,7 +302,8 @@ function handleMessage(msg) {
       S.rigDisconnectedSince = msg.rigDisconnectedSince ?? null;
       updateRigDisconnectBadge();
       renderFreq(); updateModeActive(); updateBandActive(); updateVfoActive(); renderSplit(); renderPTT();
-      window.RadioFunctions?.syncStates?.({ vfo: S.vfo, split: S.split });
+      window.RadioFunctions?.syncStates?.({ vfo: S.vfo, split: S.split, preamp: msg.preamp, attenuator: msg.attenuator, tuner: msg.tuner });
+      if (msg.filterNum) document.getElementById('bw-select').value = String(msg.filterNum);
       if (typeof msg.rigPowerOn === 'boolean') {
         window.AppState.rigPowerOn = msg.rigPowerOn;
         window.RadioFunctions?.handlePowerState?.(msg.rigPowerOn);
@@ -251,8 +314,14 @@ function handleMessage(msg) {
       // empty until the NEXT unrelated online_update/radio_lock_state
       // broadcast happened to arrive.
       window.OpPanel?.handleWS?.(msg);
+      // The radio may have changed hands while there was no link. Before the
+      // user is known the state comes with the page start (app:ready below).
+      if (window.CurrentUser && msg.locked !== undefined) setLock(msg);
+      if (!S.ptt) _pttKeep(false);
       break;
     case 'freq':
+      // A reading from before this phone's own change: ask again a moment later
+      if (Date.now() - _freqSetAt < 1000) { askFreqLater(); break; }
       S.freq = msg.freq; renderFreq(); updateBandActive();
       break;
     case 'freqB':
@@ -297,12 +366,8 @@ function handleMessage(msg) {
       if (msg.ptt) window.FT8Timer?.reset();
       break;
     case 'radio_lock_state':
-      S.lock = { locked: !!msg.locked, user_id: msg.user_id, username: msg.username, callsign: msg.callsign };
-      _syncLockToAppState();
-      renderLock(); renderLockedControls();
+      setLock(msg);
       window.OpPanel?.handleWS?.(msg);
-      // Microphone in readiness while this phone holds the TRX.
-      window.MobileAudio?.setWarm?.(iHaveLock());
       break;
     case 'online_update':
       // The "Operatorzy" card (op-list/op-btn-*,
@@ -353,7 +418,7 @@ function handleMessage(msg) {
       window.MobileAudio?.onRxWebrtcError?.(msg);
       break;
     case 'qso_logged':
-      if (msg.qso) prependLog(msg.qso);
+      if (msg.qso && msg.qso.user_id === myUid()) loadLog();   // sent to everybody
       break;
     // auto_qso_status / auto_seq_status / wsjtx_decode /
     // ft8_tx_status / cw_sending / ... are NOT handled here — they're
@@ -456,10 +521,17 @@ async function toggleLock() {
   } catch (e) { showToast(I18n.t('m_network_error'), 'error'); }
 }
 
+// Permissions first (auth.js), then: nothing without the radio
 function renderLockedControls() {
+  if (window.CurrentUser && window.Auth) window.Auth.reapplyPermissions();
+  else _lockControls();
+}
+window.addEventListener('app:permissions', _lockControls);
+function _lockControls() {
   const enabled = canControl();
-  document.querySelectorAll('button[data-perm-disable], input[data-perm-disable]').forEach(el => { el.disabled = !enabled; });
-  document.querySelectorAll('#m-mode-row .m-chip, #m-band-row .m-chip').forEach(c => { c.disabled = !enabled; });
+  if (!enabled) document.querySelectorAll('button[data-perm-disable], input[data-perm-disable]').forEach(el => { el.disabled = true; });
+  document.querySelectorAll('#m-mode-row .m-chip, #m-band-row .m-chip, #bw-select, #preamp-select, #att-select, #rig-dynamic-sliders input')
+    .forEach(c => { c.disabled = !enabled; });
   const strip = document.getElementById('m-freq-strip');
   if (strip) strip.dataset.disabled = enabled ? '0' : '1';
 }
@@ -469,12 +541,18 @@ function renderLockedControls() {
 // separate, simpler read+swap+equalize control below, not independently
 // drag-tunable on mobile). ─────────────────────────────────────────────────
 function renderFreq() {
+  rememberBand();
   document.getElementById('m-freq').textContent = fmtFreq(S.freq);
   document.getElementById('m-freq-other').textContent = fmtFreq(S.freqB);
   // qsolog.js::quickLog() reads window.AppState.freq for the logged QSO's
   // band/frequency (const S = window.AppState there, a DIFFERENT object
   // than this file's own S) — keep it mirrored.
   window.AppState.freq = S.freq;
+  renderLogNow();
+}
+// Band and mode the contact will be logged with
+function renderLogNow() {
+  document.getElementById('m-qlog-now').textContent = [findBand(S.freq), S.mode].filter(Boolean).join(' · ');
 }
 
 function buildModeChips() {
@@ -494,7 +572,10 @@ function buildModeChips() {
 }
 
 function updateModeActive() {
+  rememberBand();
   window.AppState.mode = S.mode; // see renderFreq() note on window.AppState mirroring
+  renderLogNow();
+  window.QSOLog?.updateRstDefaults?.(S.mode);
   document.querySelectorAll('#m-mode-row .m-chip').forEach(btn => {
     btn.classList.toggle('active', btn.dataset.mode === S.mode);
   });
@@ -506,20 +587,37 @@ function buildBandChips() {
   row.innerHTML = bands.map(b => {
     const r = S.allBands[b];
     if (!r) return '';
-    return `<button class="m-chip" data-band="${b}" data-freq="${r.def}" data-mode="${S.mode || 'USB'}">${b}</button>`;
+    return `<button class="m-chip" data-band="${b}" data-freq="${r.def}">${b}</button>`;
   }).join('');
   row.querySelectorAll('.m-chip').forEach(btn => {
     btn.addEventListener('click', () => {
       if (!canControl()) { showToast(I18n.t('m_need_radio_band'), 'error'); return; }
-      S.freq = parseInt(btn.dataset.freq, 10);
-      if (btn.dataset.mode) S.mode = btn.dataset.mode;
+      const last = bandMemory()[btn.dataset.band];
+      S.freq = last?.freq || parseInt(btn.dataset.freq, 10);
+      S.mode = last?.mode || S.mode;
       renderFreq(); updateModeActive(); updateBandActive();
-      wsSend({ type: 'freq', freq: S.freq });
-      if (btn.dataset.mode) wsSend({ type: 'mode', mode: btn.dataset.mode });
+      sendFreq(S.freq);
+      if (S.mode) wsSend({ type: 'mode', mode: S.mode });
     });
   });
   updateBandActive();
   renderLockedControls();
+}
+
+// Last frequency and mode on each band; the same store as the desktop page (ui.js).
+function bandMemory() {
+  try { return JSON.parse(localStorage.getItem('bandFreq_' + (myUid() || 'default')) || '{}'); } catch (e) { return {}; }
+}
+let _bandMemTimer = null;
+function rememberBand() {
+  clearTimeout(_bandMemTimer);
+  _bandMemTimer = setTimeout(() => {
+    const band = findBand(S.freq);
+    if (!band || !S.mode || !iHaveLock()) return;      // not what another operator tunes
+    const mem = bandMemory();
+    mem[band] = { freq: S.freq, mode: S.mode, ts: Date.now() };
+    try { localStorage.setItem('bandFreq_' + (myUid() || 'default'), JSON.stringify(mem)); } catch (e) {}
+  }, 2000);
 }
 
 function updateBandActive() {
@@ -556,20 +654,20 @@ async function loadBandsConfig() {
 // broadcast with skip=ws (see webapp.py ~5458), so the sender needs a
 // local update before sending, same as mode/band chips in v1.
 function updateVfoActive() {
-  document.getElementById('m-vfoa-btn')?.classList.toggle('active', S.vfo !== 'VFOB');
-  document.getElementById('m-vfob-btn')?.classList.toggle('active', S.vfo === 'VFOB');
+  const [a, b] = document.querySelectorAll('#m-vfo-btn span');
+  a.classList.toggle('active', S.vfo !== 'VFOB');
+  b.classList.toggle('active', S.vfo === 'VFOB');
 }
 
 function renderSplit() {
   document.getElementById('m-split-btn')?.classList.toggle('active', S.split);
 }
 
-function vfoSelect(vfo) {
+function vfoToggle() {
   if (!canControl()) { showToast(I18n.t('m_take_radio_btn'), 'error'); return; }
-  if (S.vfo === vfo) return;
-  S.vfo = vfo;
+  S.vfo = S.vfo === 'VFOB' ? 'VFOA' : 'VFOB';
   updateVfoActive();
-  wsSend({ type: 'vfo', vfo });
+  wsSend({ type: 'vfo', vfo: S.vfo });
 }
 
 // swap/equalize use the native CI-V 07 B0/A0 commands (civ.py::vfo_swap/
@@ -604,6 +702,15 @@ function toggleSplit() {
   wsSend({ type: 'split', split: S.split, freqB: S.freqB });
 }
 
+// Tuning buttons
+function step(hz) {
+  if (!canControl()) { showToast(I18n.t('m_need_radio_tune'), 'error'); return; }
+  if (!S.freq) return;
+  S.freq = Math.round((S.freq + hz) / 10) * 10;
+  renderFreq(); updateBandActive();
+  sendFreq(S.freq);
+}
+
 // ── Frequency drag strip (VFO A) ─────────────────────────────────────────────
 function initFreqStrip() {
   const strip = document.getElementById('m-freq-strip');
@@ -619,7 +726,7 @@ function initFreqStrip() {
     const now = performance.now();
     if (!force && now - lastSentAt < 50) return;
     lastSentAt = now;
-    wsSend({ type: 'freq', freq: Math.round(pendingFreq / 10) * 10 });
+    sendFreq(Math.round(pendingFreq / 10) * 10);
   }
 
   strip.addEventListener('pointerdown', (e) => {
@@ -654,6 +761,8 @@ function initFreqStrip() {
     strip.classList.remove('dragging');
     try { strip.releasePointerCapture(e.pointerId); } catch (err) {}
     sendMaybe(true);
+    S.freq = Math.round(pendingFreq / 10) * 10;
+    renderFreq(); updateBandActive();
     pendingFreq = null; dragBand = null;
   }
   strip.addEventListener('pointerup', endDrag);
@@ -662,11 +771,19 @@ function initFreqStrip() {
 }
 
 // ── Meters ───────────────────────────────────────────────────────────────────
+// S-meter: 0..9 = S0..S9, 9..15 = S9+0..+60 dB (same scale as ui.js)
 function renderMeters() {
-  document.getElementById('m-smeter').textContent = S.sMeter != null ? S.sMeter : '--';
-  document.getElementById('m-pwr').textContent = S.pwr != null ? S.pwr : '--';
-  document.getElementById('m-swr').textContent = S.swr != null ? S.swr : '--';
-  document.getElementById('m-alc').textContent = S.alc != null ? S.alc : '--';
+  const put = (id, text, color) => {
+    const el = document.getElementById(id);
+    el.textContent = text; el.style.color = color || '';
+  };
+  const v = S.sMeter || 0;
+  put('m-smeter', v <= 9 ? `S${Math.round(v)}` : `S9+${Math.round((v - 9) * 10)} dB`, v > 9 ? '#fbbf24' : '');
+  const pct = Math.min(100, v <= 9 ? v / 9 * 57 : 57 + (v - 9) / 6 * 43);
+  document.getElementById('m-smeter-bar').style.clipPath = `inset(0 ${100 - pct}% 0 0)`;
+  put('m-pwr', S.pwr == null ? '--' : Math.round(S.pwr) + '%');
+  put('m-swr', S.swr == null ? '--' : S.swr >= 10 ? '>10' : S.swr.toFixed(1), S.swr == null ? '' : S.swr > 3 ? 'var(--red)' : S.swr > 2 ? 'var(--amber)' : '#4ade80');
+  put('m-alc', S.alc == null ? '--' : Math.round(S.alc) + '%');
 }
 
 // ── PTT (press-and-hold — see plan for why not a toggle) ────────────────────
@@ -708,10 +825,14 @@ function initPTT() {
   btn.addEventListener('pointerleave', (e) => { if (e.pointerType === 'mouse' && S.ptt) up(e); });
 }
 
+let _shownPtt = false;
 function renderPTT() {
+  if (S.ptt && !_shownPtt) { S.pwr = S.swr = S.alc = null; renderMeters(); }   // not the previous transmission
+  _shownPtt = S.ptt;
+  document.getElementById('m-meterbox').classList.toggle('tx', S.ptt);
   const btn = document.getElementById('m-ptt-btn');
   btn.classList.toggle('active', S.ptt);
-  btn.textContent = S.ptt ? 'NADAJE' : 'PTT';
+  btn.textContent = S.ptt ? I18n.t('m_ptt_on') : 'PTT';
 }
 
 // ── CW macro grid — tap = CW.sendMacro(id), long-press = CW.startEdit(id).
@@ -740,26 +861,8 @@ function initCwMacroGestures() {
   });
 }
 
-// ── Manual frequency entry (long-press #m-freq / #m-freq-other) ──────────
-// Same tap-vs-hold gesture pattern as initCwMacroGestures above, but
-// there's no competing short-tap action here (the freq display isn't
-// clickable otherwise), so any hold just opens the edit modal.
-let _freqEditVfo = null; // 'A' | 'B' — which display was long-pressed
-
-function initFreqEditGestures() {
-  [['m-freq', 'A'], ['m-freq-other', 'B']].forEach(([id, vfo]) => {
-    const el = document.getElementById(id);
-    if (!el) return;
-    let pressTimer = null;
-    el.addEventListener('pointerdown', () => {
-      pressTimer = setTimeout(() => openFreqEdit(vfo), 550);
-    });
-    const cancelTimer = () => clearTimeout(pressTimer);
-    el.addEventListener('pointerup', cancelTimer);
-    el.addEventListener('pointerleave', cancelTimer);
-    el.addEventListener('pointercancel', cancelTimer);
-  });
-}
+// ── Manual frequency entry (tap on #m-freq / #m-freq-other) ──────────────
+let _freqEditVfo = null; // 'A' | 'B' — which display was tapped
 
 function openFreqEdit(vfo) {
   if (!canControl()) { showToast(I18n.t('m_need_radio_freq'), 'error'); return; }
@@ -784,13 +887,11 @@ function closeFreqEdit() {
 
 function saveFreqEdit() {
   const input = document.getElementById('m-freq-edit-input');
-  const raw = (input?.value || '').trim().replace(',', '.');
-  const v = parseFloat(raw);
-  if (!raw || isNaN(v) || v <= 0) { showToast(I18n.t('m_invalid_freq'), 'error'); return; }
-  // Accept either MHz ("14.074") or raw Hz — any real ham frequency in
-  // MHz is well under 1000, so a bigger typed number must already be Hz
-  // (same heuristic as qso_db.py's _normalize_freq_mhz).
-  const hz = Math.round(v < 1000 ? v * 1e6 : v);
+  // "14.074.55" (as displayed), "14,074", MHz, kHz (14074) or Hz
+  const [mhz, ...rest] = (input?.value || '').replace(/\s/g, '').replace(/,/g, '.').split('.');
+  const raw = mhz + (rest.length ? '.' + rest.join('') : ''), v = /^\d+(\.\d*)?$/.test(raw) ? parseFloat(raw) : 0;
+  const hz = Math.round(v < 1000 ? v * 1e6 : v < 1e6 ? v * 1e3 : v);
+  if (hz < 100000 || hz > 11e9) { showToast(I18n.t('m_invalid_freq'), 'error'); return; }
   if (_freqEditVfo === 'B') {
     S.freqB = hz;
     renderFreq();
@@ -798,53 +899,148 @@ function saveFreqEdit() {
   } else {
     S.freq = hz;
     renderFreq();
-    wsSend({ type: 'freq', freq: hz });
+    sendFreq(hz);
   }
   closeFreqEdit();
 }
 
 // ── QSO log ──────────────────────────────────────────────────────────────────
-function renderLogRow(q) {
-  const time = (q.time_on || '').slice(0, 5);
-  // call/band/mode are operator-typed QSO fields (not just radio-derived) -
-  // same unescaped-innerHTML gap already fixed once in desktop's qsolog.js.
-  return `<div class="m-log-item">
-    <span class="m-log-call">${esc(q.call || '')}</span>
-    <span class="m-log-meta">${esc(q.band || '')} ${esc(q.mode || '')} ${time}</span>
-  </div>`;
+let _log = [], _logTotal = 0, _logAsk = 0, _logBusy = false, _editQso = null;
+
+const logDay = d => String(d || '').replace(/\D/g, '').replace(/(....)(..)(..)/, '$3.$2.$1');
+const logTime = t => String(t || '').replace(/\D/g, '').slice(0, 4).replace(/(..)(..)/, '$1:$2');
+
+function logDayTitle(d) {
+  const utc = off => new Date(Date.now() - off * 864e5).toISOString().slice(0, 10).replace(/-/g, '');
+  const name = d === utc(0) ? 'm_log_today' : d === utc(1) ? 'm_log_yesterday' : '';
+  return (name ? I18n.t(name) + ', ' : '') + logDay(d);
 }
 
-function prependLog(q) {
+// Everything here was typed by an operator or came from an imported file: esc()
+function renderLog() {
   const list = document.getElementById('m-log-list');
-  const empty = list.querySelector('.m-log-empty');
-  if (empty) empty.remove();
-  list.insertAdjacentHTML('afterbegin', renderLogRow(q));
-}
-
-async function loadLog() {
-  const list = document.getElementById('m-log-list');
-  try {
-    const r = await fetch('/api/qsolog?per=25');
-    const d = await r.json();
-    const qsos = d.qsos || [];
-    list.innerHTML = qsos.length
-      ? qsos.map(renderLogRow).join('')
-      : `<div class="m-log-empty">${I18n.t('m_log_empty')}</div>`;
-  } catch (e) {
-    list.innerHTML = `<div class="m-log-empty">${I18n.t('m_load_error')}</div>`;
+  if (!_log.length) {
+    list.innerHTML = `<div class="m-log-empty">${I18n.t(logSearch() ? 'm_log_nothing' : 'm_log_empty')}</div>`;
+    return;
   }
+  let day = null;
+  list.innerHTML = _log.map((q, i) => {
+    const d = String(q.qso_date || '').replace(/\D/g, '');
+    const head = d === day ? '' : `<div class="m-log-day">${logDayTitle(d)}</div>`;
+    day = d;
+    const where = [window.WSJTX?.countryFor?.(q.call)?.name || q.country, q.gridsquare].filter(Boolean).join(' · ');
+    return head + `<button class="m-log-item" onclick="Mobile.openQso(${i})">
+      <span><b>${esc(q.call)}</b><small>${esc(where) || '&nbsp;'}</small></span>
+      <span>${esc(q.band)} ${esc(q.mode)}<i>S ${esc(q.rst_sent) || '-'} R ${esc(q.rst_rcvd) || '-'}</i><small>${logTime(q.time_on)} UTC</small></span>
+    </button>`;
+  }).join('');
+}
+
+const logSearch = () => document.getElementById('m-log-search').value.trim().toUpperCase();
+
+// Own contacts only (without user_id an admin gets everybody's). `more` = the next page.
+async function loadLog(more) {
+  if (more && (_logBusy || _log.length >= _logTotal)) return;
+  const ask = ++_logAsk, per = more ? 50 : Math.min(200, Math.max(50, Math.ceil(_log.length / 50) * 50));
+  _logBusy = true;
+  try {
+    const p = new URLSearchParams({ per, page: more ? Math.floor(_log.length / 50) + 1 : 1, user_id: myUid(), call: logSearch() });
+    const r = await fetch('/api/qsolog?' + p);
+    if (!r.ok) throw new Error(r.status);
+    const d = await r.json();
+    if (ask !== _logAsk) return;                   // a newer question is on its way
+    const have = new Set(more ? _log.map(q => q.id) : []);
+    _log = (more ? _log : []).concat((d.qsos || []).filter(q => !have.has(q.id)));
+    _logTotal = d.total || 0;
+    renderLog();
+  } catch (e) {
+    if (ask === _logAsk && !_log.length) document.getElementById('m-log-list').innerHTML = `<div class="m-log-empty">${I18n.t('m_load_error')}</div>`;
+  } finally { if (ask === _logAsk) _logBusy = false; }
+}
+
+let _searchTimer = null;
+function searchLog() {
+  clearTimeout(_searchTimer);
+  _searchTimer = setTimeout(() => { _log = []; loadLog(); }, 300);
+}
+
+const QE = ['call', 'gridsquare', 'band', 'mode', 'rst_sent', 'rst_rcvd', 'comment'];
+const qe = k => document.getElementById('m-qe-' + k);
+async function openQso(i) {
+  try {
+    // The whole contact, fresh: the server overwrites every field on saving,
+    // so the ones not shown here have to go back unchanged.
+    const r = await fetch('/api/qsolog/' + encodeURIComponent(_log[i].id));
+    const q = await r.json();
+    if (!r.ok) { showToast(q.error || I18n.t('m_load_error'), 'error'); return; }
+    _editQso = q;
+    const bands = Object.keys(S.allBands);
+    if (!bands.includes(q.band)) bands.unshift(q.band || '');
+    qe('band').innerHTML = bands.map(b => `<option>${esc(b)}</option>`).join('');
+    QE.forEach(k => { qe(k).value = q[k] || ''; });
+    document.getElementById('m-qe-title').textContent = q.call;
+    document.getElementById('m-qe-time').textContent = `${logDay(q.qso_date)}, ${logTime(q.time_on)} UTC`;
+    window.MobileFT8.sheet('m-sheet-qso');
+  } catch (e) { showToast(I18n.t('m_network_error'), 'error'); }
+}
+
+async function changeQso(options, done) {
+  try {
+    const r = await fetch('/api/qsolog/' + encodeURIComponent(_editQso.id), options);
+    const d = await r.json();
+    if (!r.ok || !d.ok) { showToast('✗ ' + (d.error || I18n.t('status_error_generic')), 'error'); return; }
+    window.MobileFT8.sheet();
+    showToast(I18n.t(done));
+    loadLog();
+    window.WSJTX?.loadWorkedCalls?.();
+  } catch (e) { showToast(I18n.t('m_network_error'), 'error'); }
+}
+
+function saveQso() {
+  const q = { ..._editQso };
+  QE.forEach(k => { q[k] = qe(k).value.trim(); });
+  for (const k of ['call', 'gridsquare', 'mode']) q[k] = q[k].toUpperCase();
+  if (!q.call) { showToast(I18n.t('log_missing_callsign'), 'error'); return; }
+  // What belonged to the old band / the old call would now be wrong
+  if (q.band !== (_editQso.band || '')) q.freq = '';
+  if (q.call !== _editQso.call) for (const k of ['name', 'qth', 'dxcc', 'country', 'cont', 'cqz', 'ituz', 'state', 'iota']) q[k] = '';
+  return changeQso({ method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(q) }, 'log_qso_updated');
+}
+
+async function deleteQso() {
+  if (!await confirmModal(`${_editQso.call}\n${I18n.t('log_confirm_delete_one')}`, { danger: true, okLabel: I18n.t('common_delete_btn') })) return;
+  return changeQso({ method: 'DELETE' }, 'log_qso_deleted');
 }
 
 // ── Settings ("⋮") — audio toggle + mic device picker ───────────────────────
 function esc(s) { return String(s || '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;'); }
 
 function toggleRxAudio(forceOn) {
+  if (forceOn === undefined && window.MobileAudio?.isSilent?.()) { window.MobileAudio.play(); return; }
   const wantOn = forceOn !== undefined ? !!forceOn : !window.MobileAudio?.isRxEnabled?.();
-  const on = window.MobileAudio?.enableRx?.(wantOn) ?? false;
+  window.MobileAudio?.enableRx?.(wantOn);
+  localStorage.setItem('m_rx_on', wantOn ? '1' : '');
+  renderAudio();
+}
+function renderAudio() {
+  const MA = window.MobileAudio, on = !!MA?.isRxEnabled?.() && !MA.isSilent();
   const btn = document.getElementById('m-audio-btn');
   if (btn) { btn.textContent = on ? '🔊' : '🔇'; btn.classList.toggle('active', on); }
   const chk = document.getElementById('m-settings-audio-toggle');
   if (chk) chk.checked = on;
+}
+
+// The question about the microphone comes when the page opens, not in the
+// middle of taking the radio. It is closed again at once; it opens by itself
+// with the radio and sends only while PTT is held.
+async function askForMic() {
+  const u = window.CurrentUser || {};
+  if (!navigator.mediaDevices?.getUserMedia || u.role === 'viewer' || (u.role !== 'admin' && u.permissions?.ptt === false)) return;
+  try {
+    const p = await navigator.permissions.query({ name: 'microphone' });
+    if (p.state !== 'prompt') return;
+    (await navigator.mediaDevices.getUserMedia({ audio: true })).getTracks().forEach(t => t.stop());
+  } catch (e) { /* refused, or the browser can't tell: PTT will ask */ }
 }
 
 async function loadMicList() {
@@ -853,8 +1049,13 @@ async function loadMicList() {
   try {
     // Unlock real device labels — same throwaway-getUserMedia trick as
     // profile_audio.js (without it, enumerateDevices() returns blank labels).
-    const tmp = await navigator.mediaDevices.getUserMedia({ audio: true });
-    tmp.getTracks().forEach(t => t.stop());
+    // Only when the microphone is already allowed: this window also holds the
+    // language and "log out", which must not bring up a permission question.
+    const p = await navigator.permissions.query({ name: 'microphone' });
+    if (p.state === 'granted') {
+      const tmp = await navigator.mediaDevices.getUserMedia({ audio: true });
+      tmp.getTracks().forEach(t => t.stop());
+    }
   } catch (e) { /* permission denied — list still shows, just with generic labels */ }
   try {
     const devs = await navigator.mediaDevices.enumerateDevices();
@@ -910,13 +1111,23 @@ window.addEventListener('app:ready', () => {
 
   loadBandsConfig();
   loadLog();
+  document.getElementById('m-log-list').addEventListener('scroll', (e) => {
+    const l = e.target;
+    if (l.scrollTop + l.clientHeight > l.scrollHeight - 300) loadLog(true);
+  });
   initCwMacroGestures();
-  initFreqEditGestures();
   fetch('/api/radio/state').then(r => r.json()).then(d => {
-    S.lock = { locked: !!d.locked, user_id: d.user_id, username: d.username, callsign: d.callsign };
-    _syncLockToAppState();
-    renderLock(); renderLockedControls();
-  }).catch(() => {});
+    setLock(d);        // also when the page is reloaded while holding the radio
+  }).catch(() => {}).then(askForMic);
+  if (localStorage.getItem('m_rx_on')) toggleRxAudio(true);
+  // No rotor (rotormini.js hides its card): no tab either
+  const rot = document.getElementById('rot-side-panel'), rotTab = document.querySelector('.m-tab[data-tab="rotor"]');
+  const showRot = () => {
+    rotTab.hidden = rot.style.display !== 'flex';
+    if (rotTab.hidden && rotTab.classList.contains('active')) switchTab('radio');
+  };
+  new MutationObserver(showRot).observe(rot, { attributes: true, attributeFilter: ['style'] });
+  showRot();
   // CW.loadMacros() runs on its own (cw.js has its own 'app:ready' listener).
   // FT8 (FT8Timer.init/WSJTX.init) boots eagerly here too rather than
   // lazily on first tab-open like desktop — mobile has far fewer tabs and
@@ -937,16 +1148,13 @@ renderSplit();
 connect();
 
 window.Mobile = {
-  toggleLock, vfoSelect, vfoSwap, vfoEqualize, toggleSplit,
-  toggleRxAudio, openSettings, closeSettings, setMicDevice,
+  toggleLock, step, vfoToggle, vfoSwap, vfoEqualize, toggleSplit,
+  toggleRxAudio, renderAudio, openSettings, closeSettings, setMicDevice,
   openChat, closeChat,
-  closeFreqEdit, saveFreqEdit,
+  openFreqEdit, closeFreqEdit, saveFreqEdit,
+  searchLog, openQso, saveQso, deleteQso,
   showToast, // mobile_audio.js reuses this for its own error toasts
 };
-
-// VFO A/B select buttons (declarative, matches the mode/band chip pattern)
-document.getElementById('m-vfoa-btn')?.addEventListener('click', () => vfoSelect('VFOA'));
-document.getElementById('m-vfob-btn')?.addEventListener('click', () => vfoSelect('VFOB'));
 
 })();
 

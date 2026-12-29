@@ -23,7 +23,7 @@
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600;700;800&family=Plus+Jakarta+Sans:wght@400;500;600;700;800&display=swap" rel="stylesheet">
-<link rel="stylesheet" href="css/style.css?v=202612291800">
+<link rel="stylesheet" href="css/style.css?v=202612302100">
 <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/tabler-icons/2.47.0/iconfont/tabler-icons.min.css">
 <!-- opus-decoder.min.js usuniety: audio dekodowane natywnym AudioDecoder
      (Web Codecs API, patrz initOpusDecoder w ws.js). Biblioteka WASM byla
@@ -425,7 +425,7 @@
                zamiennikiem - cycleSpan()/
                togglePeak() poprawnie zmieniaja stan. #wf-span-select i
                #wf-peak-toggle byly tylko SYNC-TARGETAMI (if(sel)/if(chk),
-               zrodlem prawdy jest localStorage['wf_span_hz'] + _peakEnabled),
+               zrodlem prawdy jest span z radia + _peakEnabled),
                wiec usuniecie ich jest bezpieczne, init() w waterfall.js ich
                nie wymaga. -->
           <button id="wf-collapse-btn" onclick="Waterfall.toggleCollapse()" data-i18n-title="wf_collapse_title" title="Zwiń wodospad (np. gdy radio nie ma scope'a)"
@@ -880,7 +880,7 @@
           <span class="wjh" data-i18n="wj_th_country">Kraj</span>
         </div>
         <div id="wj-decodes" class="wsjtx-decode-list">
-          <div class="wj-empty" data-i18n="wj_no_decodes">Brak dekodowań — uruchom WSJT-X i kliknij ▶ START</div>
+          <div class="wj-empty" data-i18n="wj_no_decodes">Brak dekodowań — kliknij ▶ START</div>
         </div>
       </div>
 
@@ -1180,6 +1180,7 @@
             <option value="normal" data-i18n="log_which_normal">Zwykły log</option>
             <option value="contest" data-i18n="log_which_contest">Zawody</option>
             <option value="all" data-i18n="log_which_all">Wszystko</option>
+            <option value="incomplete" data-i18n="log_which_incomplete">Braki w danych (tryb, pasmo, data)</option>
           </select>
         </div>
         <div style="display:flex;flex-direction:column;gap:3px;">
@@ -1302,7 +1303,7 @@
         </select>
       </div>
       <div class="sg" style="min-width:0;"><label data-i18n="log_field_mode_lbl">TRYB *</label>
-        <select id="qso-mode" style="width:100%;min-width:0;box-sizing:border-box;font-family:var(--mono);font-size:12px;">
+        <select id="qso-mode" onchange="QSOLog.modeRst()" style="width:100%;min-width:0;box-sizing:border-box;font-family:var(--mono);font-size:12px;">
           <option>SSB</option><option>CW</option><option>FT8</option><option>FT4</option>
           <option>AM</option><option>FM</option><option>RTTY</option><option>PSK31</option><option>PSK63</option><option>PSK125</option><option>JTTY</option>
         </select>
@@ -2970,44 +2971,44 @@
     }
   } catch (e) { /* fall through to i18n.js's own 'pl' default */ }
 </script>
-<script src="js/i18n.js?v=202612291800"></script>
-<script src="js/srvmsg.js?v=202612291800"></script>
-<script src="js/theme.js?v=202612291800"></script>
-<script src="js/auth.js?v=202612291800"></script>
-<script src="js/state.js?v=202612291800"></script>
-<script src="js/ws.js?v=202612291800"></script>
-<script src="js/radiofunctions.js?v=202612291800"></script>
-<script src="js/ui.js?v=202612291800"></script>
-<script src="js/voicekeyer.js?v=202612291800"></script>
-<script src="js/advradio.js?v=202612291800"></script>
-<script src="js/radiolock.js?v=202612291800"></script>
-<script src="js/serial_ports.js?v=202612291800"></script>
-<script src="js/settings.js?v=202612291800"></script>
-<script src="js/tx_eq.js?v=202612291800"></script>
-<script src="js/cw_sidetone.js?v=202612291800"></script>
-<script src="js/relay_ui.js?v=202612291800"></script>
-<script src="js/dxcluster.js?v=202612291800"></script>
-<script src="js/audio_autodetect.js?v=202612291800"></script>
-<script src="js/com_bridge.js?v=202612291800"></script>
-<script src="js/rotator.js?v=202612291800"></script>
-<script src="js/rotormini.js?v=202612291800"></script>
-<script src="js/admin.js?v=202612291800"></script>
-<script src="js/admin_status.js?v=202612291800"></script>
-<script src="js/profile_audio.js?v=202612291800"></script>
-<script src="js/relay_admin.js?v=202612291800"></script>
-<script src="js/tunnel.js?v=202612291800"></script>
-<script src="js/dxcc.js?v=202612291800"></script>
-<script src="js/cty_data.js?v=202612291800"></script>
-<script src="js/newones.js?v=202612291800"></script>
-<script src="js/stats.js?v=202612291800"></script>
-<script src="js/grid_math.js?v=202612291800"></script>
-<script src="js/beamheading.js?v=202612291800"></script>
-<script src="js/wsjtx.js?v=202612291800"></script>
-<script src="js/wf_palettes.js?v=202612291800"></script>
-<script src="js/wsjtx_scope.js?v=202612291800"></script>
-<script src="js/chat.js?v=202612291800"></script>
-<script src="js/vfo.js?v=202612291800"></script>
-<script src="js/waterfall.js?v=202612291800"></script>
+<script src="js/i18n.js?v=202612302100"></script>
+<script src="js/srvmsg.js?v=202612302100"></script>
+<script src="js/theme.js?v=202612302100"></script>
+<script src="js/auth.js?v=202612302100"></script>
+<script src="js/state.js?v=202612302100"></script>
+<script src="js/ws.js?v=202612302100"></script>
+<script src="js/radiofunctions.js?v=202612302100"></script>
+<script src="js/ui.js?v=202612302100"></script>
+<script src="js/voicekeyer.js?v=202612302100"></script>
+<script src="js/advradio.js?v=202612302100"></script>
+<script src="js/radiolock.js?v=202612302100"></script>
+<script src="js/serial_ports.js?v=202612302100"></script>
+<script src="js/settings.js?v=202612302100"></script>
+<script src="js/tx_eq.js?v=202612302100"></script>
+<script src="js/cw_sidetone.js?v=202612302100"></script>
+<script src="js/relay_ui.js?v=202612302100"></script>
+<script src="js/dxcluster.js?v=202612302100"></script>
+<script src="js/audio_autodetect.js?v=202612302100"></script>
+<script src="js/com_bridge.js?v=202612302100"></script>
+<script src="js/rotator.js?v=202612302100"></script>
+<script src="js/rotormini.js?v=202612302100"></script>
+<script src="js/admin.js?v=202612302100"></script>
+<script src="js/admin_status.js?v=202612302100"></script>
+<script src="js/profile_audio.js?v=202612302100"></script>
+<script src="js/relay_admin.js?v=202612302100"></script>
+<script src="js/tunnel.js?v=202612302100"></script>
+<script src="js/dxcc.js?v=202612302100"></script>
+<script src="js/cty_data.js?v=202612302100"></script>
+<script src="js/newones.js?v=202612302100"></script>
+<script src="js/stats.js?v=202612302100"></script>
+<script src="js/grid_math.js?v=202612302100"></script>
+<script src="js/beamheading.js?v=202612302100"></script>
+<script src="js/wsjtx.js?v=202612302100"></script>
+<script src="js/wf_palettes.js?v=202612302100"></script>
+<script src="js/wsjtx_scope.js?v=202612302100"></script>
+<script src="js/chat.js?v=202612302100"></script>
+<script src="js/vfo.js?v=202612302100"></script>
+<script src="js/waterfall.js?v=202612302100"></script>
 <div class="modal-overlay" id="cw-edit-modal" onclick="if(event.target===this)CW.closeEdit()" style="display:none;">
   <div class="modal-box" style="min-width:280px;max-width:360px;">
     <div class="modal-header"><span id="cw-edit-title" data-i18n="cw_ed_title">MAKRO CW</span><button class="modal-close" onclick="CW.closeEdit()">✕</button></div>
@@ -3077,13 +3078,13 @@
   </div>
 </div>
 
-<script src="js/cw.js?v=202612291800"></script>
-<script src="js/cloudlog.js?v=202612291800"></script>
-<script src="js/hamlib_ui.js?v=202612291800"></script>
-<script src="js/callbook.js?v=202612291800"></script>
-<script src="js/qsolog.js?v=202612291800"></script>
-<script src="js/contest.js?v=202612291800"></script>
-<script src="js/digi.js?v=202612291800"></script>
+<script src="js/cw.js?v=202612302100"></script>
+<script src="js/cloudlog.js?v=202612302100"></script>
+<script src="js/hamlib_ui.js?v=202612302100"></script>
+<script src="js/callbook.js?v=202612302100"></script>
+<script src="js/qsolog.js?v=202612302100"></script>
+<script src="js/contest.js?v=202612302100"></script>
+<script src="js/digi.js?v=202612302100"></script>
 
 <script>
 // ── HamlibUI — panel wirtualnych radii (rigctld emulator) ────────────────────
@@ -3833,11 +3834,16 @@ async function saveProfile(prefix = 'profile') {
   };
   const st = document.getElementById(`${prefix}-status`);
   try {
-    const r = await fetch('/api/user/profile', {
+    const send = async () => (await fetch('/api/user/profile', {
       method: 'POST', headers: {'Content-Type':'application/json'},
       body: JSON.stringify(data),
-    });
-    const res = await r.json();
+    })).json();
+    let res = await send();
+    if (res.need_password) {                 // a new e-mail address
+      data.password = await UI.textPrompt(I18n.t('profile_email_pw'), '', 'password');
+      if (!data.password) return;
+      res = await send();
+    }
     if (res.ok) {
       if (st) { st.textContent = I18n.t('profile_saved_short'); st.style.color='var(--green)'; }
       window.UI?.showToast(I18n.t('profile_saved_short'));
@@ -4299,7 +4305,7 @@ document.addEventListener('DOMContentLoaded', () => {
        border-top:1px solid #1a1a1a;">Kliknij START zeby zaczac dekodowanie</div>
 </div>
 
-<script src="js/deepcw.js?v=202612291800"></script>
+<script src="js/deepcw.js?v=202612302100"></script>
 
 </body>
 </html>

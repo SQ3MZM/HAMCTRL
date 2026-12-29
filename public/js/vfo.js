@@ -16,8 +16,6 @@ const S = window.AppState;
 function _canControl() {
   const lock  = window.AppState?.radio_lock;
   const myUid = String(window.AppState?.my_uid || window.CurrentUser?.id || '');
-  const role  = window.CurrentUser?.role;
-  if (role === 'admin') return true;
   // The user must have claimed the radio — regardless of whether it's free or held
   if (!lock?.locked) return false;
   return String(lock.user_id) === myUid;

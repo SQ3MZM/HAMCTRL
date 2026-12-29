@@ -468,7 +468,7 @@ async function _editQso(id, c, done) {
   if (typeof q.exch === 'string') { try { q.exch = JSON.parse(q.exch || '{}'); } catch (e) { q.exch = {}; } }
   const inp = (l, k, v) => `<label>${_esc(l)}<input class="up" data-e="${k}" maxlength="20" value="${_esc(v || '')}"></label>`;
   const o = _box('ct-qso', _t('ct_edit_qso'), `<div class="ct-grid">${inp(_t('log_filter_call_lbl'), 'call', q.call)}
-    <label>${_t('log_pasmo_lbl')}<select data-e="band">${c.def.bands.map(b => `<option ${b === q.band ? 'selected' : ''}>${b}</option>`).join('')}</select></label>
+    <label>${_t('log_pasmo_lbl')}<select data-e="band">${(c.def.bands.includes(q.band) ? c.def.bands : [q.band, ...c.def.bands]).map(b => `<option ${b === q.band ? 'selected' : ''}>${b}</option>`).join('')}</select></label>
     ${inp(_t('dg_rst_s'), 'rst_sent', q.rst_sent)}${inp(_t('dg_rst_r'), 'rst_rcvd', q.rst_rcvd)}${c.def.serial ? inp(_t('ct_nr_sent'), 'stx', q.stx) : ''}
     ${c.def.fields.filter(f => f.k !== 'rst').map(f => inp(fieldName(f), f.k === 'nr' ? 'srx' : f.k === 'loc' ? 'gridsquare' : 'x_' + f.k, f.k === 'nr' ? q.srx : f.k === 'loc' ? q.gridsquare : q.exch?.[f.k])).join('')}</div>
     <div class="ct-row"><button id="cq-del">${_t('common_delete_btn')}</button><span style="flex:1"></span><button data-close>${_t('ui_cancel')}</button><button class="go" id="cq-ok">${_t('settings_save_btn')}</button></div>`, 460);
@@ -482,6 +482,8 @@ async function _editQso(id, c, done) {
   $(o, '#cq-ok').onclick = () => {
     const n = { ...q, exch: { ...q.exch } };
     o.querySelectorAll('[data-e]').forEach(i => { const v = i.tagName === 'SELECT' ? i.value : i.value.trim().toUpperCase(); if (i.dataset.e.startsWith('x_')) n.exch[i.dataset.e.slice(2)] = v; else n[i.dataset.e] = v; });
+    // The old frequency does not belong to a corrected band
+    if (n.band !== q.band && window.QSOLog?.freqToBand?.(parseFloat(n.freq) * 1e6) !== n.band) n.freq = '';
     send('PUT', n);
   };
   $(o, '#cq-del').onclick = async () => { if (await window.UI?.confirmModal(_t('ct_del_q', { call: q.call }), { danger: true })) send('DELETE'); };

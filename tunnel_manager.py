@@ -149,6 +149,8 @@ def _validate_duck(domain: str, token: str):
 
 
 class TunnelManager:
+    DUCK_RETRY_S = 30.0
+
     def __init__(self, hub):
         self.hub        = hub
         self._proc      = None
@@ -436,6 +438,10 @@ class TunnelManager:
                 return urllib.request.urlopen(url, timeout=10, context=ctx).read().decode().strip()
             resp = await asyncio.to_thread(_do_update)
             print(f"[tunnel] DuckDNS update: {resp}", flush=True)
+            if resp != "OK":
+                self._error = "DuckDNS odrzucil domene lub token"
+            elif self._error.startswith("DuckDNS"):
+                self._error = ""
             return resp == "OK"
         except Exception as e:
             self._error = f"DuckDNS błąd: {e}"
@@ -456,12 +462,24 @@ class TunnelManager:
         await self._broadcast()
 
         # Update the IP
-        ok = await self._duckdns_update_ip()
-        if not ok:
+        if not await self._duckdns_update_ip():
+            # Usually no network yet (the PC starts faster than the router
+            # after a power cut) - keep trying, or the address stays old.
             self._status = "error"
             await self._broadcast()
+            self._task = asyncio.create_task(self._duckdns_retry(domain))
             return
+        await self._duckdns_ready(domain)
 
+    async def _duckdns_retry(self, domain: str):
+        while True:
+            await asyncio.sleep(self.DUCK_RETRY_S)
+            if await self._duckdns_update_ip():
+                break
+            await self._broadcast()
+        await self._duckdns_ready(domain)
+
+    async def _duckdns_ready(self, domain: str):
         fqdn = f"{domain}.duckdns.org"
         port = self._cfg.get("staticPort", "8001")
 
@@ -646,7 +664,7 @@ class TunnelManager:
                 # fail with "Input redirection is not supported" (seen live
                 # from the 'timeout' command inside duckdns_create.bat).
                 r = subprocess.run(cmd, capture_output=True, text=True, encoding='utf-8',
-                                    errors='replace', timeout=300, stdin=subprocess.DEVNULL)
+                                    errors='replace', timeout=1200, stdin=subprocess.DEVNULL)
                 print(f"[tunnel] win-acme exit={r.returncode}", flush=True)
                 if r.stdout: print(f"[tunnel] win-acme out: {r.stdout[-500:]}", flush=True)
                 if r.stderr: print(f"[tunnel] win-acme err: {r.stderr[-500:]}", flush=True)
@@ -670,8 +688,15 @@ class TunnelManager:
                 return r.returncode == 0
             except Exception as e:
                 print(f"[tunnel] win-acme exception: {e}", flush=True)
+                self._last_cert_error = f"win-acme: {type(e).__name__}"
                 return False
 
+        def _pem():
+            try:
+                return _wacs_cp.read_bytes()
+            except OSError:
+                return b""
+        _before = _pem()
         print("[tunnel] run_in_executor START", flush=True)
         try:
             ok = await asyncio.get_event_loop().run_in_executor(None, _run_wacs)
@@ -679,8 +704,9 @@ class TunnelManager:
             if ok:
                 cp = (_DATA / "letsencrypt" / "pem" / f"{fqdn}-chain.pem")
                 kp = (_DATA / "letsencrypt" / "pem" / f"{fqdn}-key.pem")
-                if cp.exists():
+                if cp.exists() and _pem() != _before:
                     return str(cp), str(kp)
+                self._last_cert_error = "win-acme zakonczyl prace bez bledu, ale nie zapisal nowego certyfikatu."
         except Exception as e:
             print(f"[tunnel] win-acme exception: {e}", flush=True)
         return "", ""
@@ -924,17 +950,15 @@ class TunnelManager:
             return "", ""
 
     async def gen_cert_task(self):
-        """Generate a Let's Encrypt certificate for DuckDNS."""
+        """Generate a Let's Encrypt certificate for DuckDNS. True = there is a
+        good certificate, False = failed, None = no DuckDNS domain."""
         domain = self._cfg.get("duckDomain", "").strip().replace(".duckdns.org", "")
         if not domain:
             await self._broadcast_msg("✗ Brak domeny DuckDNS w konfiguracji")
-            return
+            return None
         fqdn = f"{domain}.duckdns.org"
         await self._broadcast_msg(f"Generuję certyfikat dla {fqdn}...")
         print(f"[tunnel] gen_cert_task: {fqdn}", flush=True)
-        # Clear the old cert to force a new one
-        self._cfg["certPath"] = ""
-        self._cfg["keyPath"]  = ""
         cert, key = await self._get_letsencrypt_cert(fqdn, domain)
         if cert and key:
             self._cfg["certPath"] = cert
@@ -954,6 +978,7 @@ class TunnelManager:
             print("[tunnel] RESTART THE SERVER to start using the new cert.", flush=True)
             print("[tunnel] (the server loads the cert at startup - it's still holding the old one)", flush=True)
             print("[tunnel] ============================================", flush=True)
+            return True
         else:
             # Show the specific reason if we captured one (e.g. win-acme needs
             # Administrator rights) — a generic "check the logs" leaves a new
@@ -961,6 +986,7 @@ class TunnelManager:
             _reason = getattr(self, "_last_cert_error", "") or \
                 "Generowanie certyfikatu nie powiodlo sie — sprawdz logi serwera."
             await self._broadcast_msg("✗ " + _reason)
+            return False
 
     async def _broadcast_msg(self, msg: str):
         """Send a toast to the UI."""

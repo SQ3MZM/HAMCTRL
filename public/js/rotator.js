@@ -112,7 +112,7 @@ async function load() {
     render();
   } catch(e) {
     const el = document.getElementById('rotators-container');
-    if (el) el.innerHTML = `<div style="text-align:center;padding:30px;font-family:var(--mono);font-size:12px;color:var(--dim)">Brak rotatorów lub błąd połączenia.<br>Skonfiguruj w Ustawienia → Admin.</div>`;
+    if (el) el.innerHTML = `<div style="text-align:center;padding:30px;font-family:var(--mono);font-size:12px;color:var(--dim)">${I18n.t('rot_load_err')}</div>`;
   }
 }
 
@@ -128,7 +128,7 @@ function render() {
   const el = document.getElementById('rotators-container');
   if (!el) return;
   if (!rotators.length) {
-    el.innerHTML = `<div style="text-align:center;padding:40px;font-family:var(--mono);font-size:12px;color:var(--dim)">Brak skonfigurowanych rotatorów.<br>Dodaj w Ustawienia → Admin.</div>`;
+    el.innerHTML = `<div style="text-align:center;padding:40px;font-family:var(--mono);font-size:12px;color:var(--dim)">${I18n.t('rot_empty')}</div>`;
     return;
   }
   el.innerHTML = rotators.map(r => buildCard(r)).join('');
@@ -165,7 +165,7 @@ function buildCard(rot) {
           <div class="az-val" id="rot-az-disp-${rot.id}">${rot.azimuth.toFixed(1)}°</div>
           ${isAzEl ? `<div class="el-val" id="rot-el-disp-${rot.id}">EL: ${rot.elevation.toFixed(1)}°</div>` : ''}
           <div id="rot-moving-${rot.id}" style="font-family:var(--mono);font-size:10px;margin-top:3px;color:${rot.moving?'var(--amber)':'var(--dim)'}">
-            ${rot.moving ? `● OBRACA → ${rot.target_az}°` : '● W POZYCJI'}
+            ${rot.moving ? `${I18n.t('rot_turning')} ${rot.target_az}°` : I18n.t('rot_in_pos')}
           </div>
         </div>
       </div>
@@ -175,7 +175,7 @@ function buildCard(rot) {
 
         <!-- Type a locator, degrees, or a callsign -->
         <div style="margin-bottom:10px;">
-          <div class="form-label" style="margin-bottom:5px;">LOCATOR / ZNAK / STOPNIE</div>
+          <div class="form-label" style="margin-bottom:5px;">${I18n.t('rot_in_lbl')}</div>
           <div style="display:flex;gap:5px;">
             <input type="text" id="rot-target-${rot.id}"
               placeholder="KO02 / SP3MZM / 270"
@@ -195,7 +195,7 @@ function buildCard(rot) {
         <!-- Manual Az / El -->
         <div style="display:grid;grid-template-columns:1fr${isAzEl?' 1fr':''};gap:6px;margin-bottom:8px;">
           <div>
-            <div class="form-label">AZYMUT °</div>
+            <div class="form-label">${I18n.t('rot_az_lbl')}</div>
             <input type="number" id="rot-az-input-${rot.id}" min="0" max="450" step="1"
               value="${Math.round(rot.target_az)}"
               style="padding:6px 8px;font-size:13px;"
@@ -203,7 +203,7 @@ function buildCard(rot) {
           </div>
           ${isAzEl ? `
           <div>
-            <div class="form-label">ELEWACJA °</div>
+            <div class="form-label">${I18n.t('rot_el_lbl')}</div>
             <input type="number" id="rot-el-input-${rot.id}" min="0" max="180" step="1"
               value="${Math.round(rot.target_el)}"
               style="padding:6px 8px;font-size:13px;"
@@ -215,7 +215,7 @@ function buildCard(rot) {
         <div style="display:flex;gap:5px;margin-bottom:10px;">
           <button class="rot-btn" data-perm-disable="rotator_control"
             onclick="Rotator.setPos(${rot.id})"
-            style="flex:2;background:rgba(76,219,106,0.1);">▶ IDZIE</button>
+            style="flex:2;background:rgba(76,219,106,0.1);">${I18n.t('rot_go')}</button>
           <button class="rot-btn" data-perm-disable="rotator_control"
             onclick="Rotator.stop(${rot.id})"
             style="flex:1;color:var(--red);border-color:rgba(224,82,82,0.3);background:rgba(224,82,82,0.08);">■ STOP</button>
@@ -226,7 +226,7 @@ function buildCard(rot) {
 
         <!-- Preset directions -->
         <div>
-          <div class="form-label" style="margin-bottom:5px;">PRESET KIERUNKI</div>
+          <div class="form-label" style="margin-bottom:5px;">${I18n.t('rot_presets')}</div>
           <div style="display:grid;grid-template-columns:repeat(4,1fr);gap:3px;">
             ${[['N','0'],['NE','45'],['E','90'],['SE','135'],['S','180'],['SW','225'],['W','270'],['NW','315']].map(([l,a]) =>
               `<button class="dir-btn" data-perm-disable="rotator_control"
@@ -246,7 +246,7 @@ function previewTarget(id) {
   const prv = document.getElementById(`rot-target-preview-${id}`);
   if (!inp || !prv) return;
   const result = resolveTarget(inp.value);
-  prv.textContent = result ? `→ Azymut: ${result.az}° ${result.label || ''}` : (inp.value ? '⚠ Nieprawidłowy locator / kąt' : '');
+  prv.textContent = result ? `→ ${result.az}° ${result.label || ''}` : (inp.value ? I18n.t('rot_bad_fmt') : '');
   // Empty/invalid input -> result is null -> setHint(id, null) clears it,
   // same as deleting a callsign in the FT8 quick-log (see updateBeamRow).
   setHint(id, result ? result.az : null);
@@ -257,7 +257,7 @@ function goTarget(id) {
   const inp = document.getElementById(`rot-target-${id}`);
   if (!inp || !inp.value.trim()) return;
   const result = resolveTarget(inp.value);
-  if (!result) { window.UI?.showToast('⚠ Nieprawidłowy locator lub kąt', 'error'); return; }
+  if (!result) { window.UI?.showToast(I18n.t('rot_bad_fmt'), 'error'); return; }
 
   // Fill in the az field and go
   const azInp = document.getElementById(`rot-az-input-${id}`);
@@ -375,8 +375,8 @@ function updateCard(rot) {
   const movD = document.getElementById(`rot-moving-${rot.id}`);
   if (elD)  elD.textContent  = `EL: ${rot.elevation.toFixed(1)}°`;
   if (movD) movD.innerHTML   = rot.moving
-    ? `<span style="color:var(--amber)">● OBRACA → ${rot.target_az}°</span>`
-    : `<span style="color:var(--dim)">● W POZYCJI</span>`;
+    ? `<span style="color:var(--amber)">${I18n.t('rot_turning')} ${rot.target_az}°</span>`
+    : `<span style="color:var(--dim)">${I18n.t('rot_in_pos')}</span>`;
 
   // The rotor is actually moving now (from ANY command - this update, a
   // preset button, another operator) - a lingering hint would read as "go
@@ -547,7 +547,8 @@ function compassClick(event, id) {
 
 // ── Actions ───────────────────────────────────────────────────────────────────
 async function setPos(id) {
-  const az  = parseFloat(document.getElementById(`rot-az-input-${id}`)?.value) || 0;
+  const az  = parseFloat(document.getElementById(`rot-az-input-${id}`)?.value);
+  if (isNaN(az)) { window.UI?.showToast(I18n.t('rot_bad_fmt'), 'error'); return; }
   const elI = document.getElementById(`rot-el-input-${id}`);
   const el  = elI ? (parseFloat(elI.value)||0) : 0;
   await apiPost(`/api/rotator/${id}/position`, {az, el});

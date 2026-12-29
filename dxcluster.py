@@ -24,6 +24,7 @@ import ipaddress
 import re
 import socket
 import time
+import unicodedata
 from typing import Callable, Optional
 
 try:
@@ -295,6 +296,7 @@ _DX_RE = re.compile(
 # inside the comment. This finds the time token at the tail regardless of
 # what follows it and cuts it (plus everything after) off the comment.
 _DX_TAIL_TIME_RE = re.compile(r'(?<!\d)(\d{4})Z\S*(?:\s+\S+)?\s*$', re.IGNORECASE)
+_NO_ASCII = str.maketrans("łŁøØđĐ", "lLoOdD")
 _CTRL_CHARS_RE = re.compile(r'[\x00-\x1f\x7f]')
 
 
@@ -324,6 +326,10 @@ class DXClusterClient:
 
     def is_connected(self) -> bool:
         return self._connected
+
+    def is_running(self) -> bool:
+        """Connected or still trying."""
+        return self._task is not None and not self._task.done()
 
     async def _status(self, status: str, msg: str = ""):
         _log_line(f"{self.login}@{self.host}:{self.port} -> {status}" + (f" ({msg})" if msg else ""))
@@ -541,7 +547,10 @@ class DXClusterClient:
         if not self._writer or not self._connected:
             return False
         try:
-            self._writer.write((cmd + "\r\n").encode('ascii'))
+            # Clusters take plain ASCII: "Łódź" goes out as "Lodz"
+            cmd = unicodedata.normalize("NFKD", cmd.translate(_NO_ASCII))
+            cmd = "".join(c for c in cmd if not unicodedata.combining(c))
+            self._writer.write((cmd + "\r\n").encode('ascii', 'replace'))
             await self._writer.drain()
             return True
         except Exception as e:
@@ -558,6 +567,7 @@ class ClusterManager:
         """on_broadcast(user_id, message) — sends over WS to a specific user."""
         self.on_broadcast = on_broadcast
         self._clients: dict[str, DXClusterClient] = {}
+        self._locks: dict[str, asyncio.Lock] = {}
         # Cache of the last N spots per user - returned when a tab is reopened.
         # 300 (bylo 100): na zapchanym pasmie zalew spotow cyfrowych (FT8)
         # wypychal z tego bufora spoty CW/SSB w czasie znacznie krotszym niz
@@ -594,8 +604,18 @@ class ClusterManager:
         return merged[-self._max_history:]
 
     async def connect_user(self, user_id: str, host: str, port: int,
-                            login: str, password: str = ""):
-        """Create/reset the connection for a user."""
+                            login: str, password: str = "", auto: bool = False):
+        """Create/reset the connection for a user. One at a time per account:
+        two pages opened at once must not leave two connections with the same
+        callsign. `auto` (server start, page opened) keeps a connection that is
+        already there or being retried, and retries when there is no DNS yet."""
+        async with self._locks.setdefault(user_id, asyncio.Lock()):
+            return await self._connect_user(user_id, host, port, login, password, auto)
+
+    async def _connect_user(self, user_id, host, port, login, password, auto):
+        old = self._clients.get(user_id)
+        if auto and old and old.is_running() and (old.host, old.port, old.login) == (host, port, login):
+            return old
         # Close the previous connection if one exists
         old = self._clients.pop(user_id, None)
         if old:
@@ -622,7 +642,7 @@ class ClusterManager:
         # EVERY path that actually opens the connection is covered,
         # including the auto_connect-on-login path in ws_handler.
         _safe, _why = await _resolve_and_check_safe(host, port)
-        if not _safe:
+        if not _safe and not (auto and _why.startswith("Nie mozna rozwiazac")):
             await _on_status("error", _why)
             return None
 
@@ -633,9 +653,10 @@ class ClusterManager:
         return client
 
     async def disconnect_user(self, user_id: str):
-        client = self._clients.pop(user_id, None)
-        if client:
-            await client.disconnect()
+        async with self._locks.setdefault(user_id, asyncio.Lock()):
+            client = self._clients.pop(user_id, None)
+            if client:
+                await client.disconnect()
 
     async def send_command(self, user_id: str, cmd: str) -> bool:
         client = self._clients.get(user_id)

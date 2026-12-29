@@ -433,7 +433,7 @@ function onInput() {
 async function go() {
   const inp=document.getElementById('rot-target-inp');
   const t=parseTarget(inp?inp.value:'');
-  if (!t) { window.UI?.showToast?.('⚠ Podaj stopnie (270) lub lokator (KO02)','error'); return; }
+  if (!t) { window.UI?.showToast?.(I18n.t('rot_enter'),'error'); return; }
   if (!_rotId) { window.UI?.showToast?.(I18n.t('rot_none'),'error'); return; }
   try {
     const r=await fetch('/api/rotator/'+_rotId+'/position',{
@@ -442,7 +442,7 @@ async function go() {
     });
     const res=await r.json();
     if (res.ok) {
-      _taz=t.az; window.UI?.showToast?.('↻ Cel: '+t.label);
+      _taz=t.az; window.UI?.showToast?.(I18n.t('rot_target')+' '+t.label);
       if (inp) inp.value='';
       const prv=document.getElementById('rot-target-preview');
       if (prv) prv.textContent='';
@@ -455,7 +455,7 @@ async function stop() {
   try {
     const r=await fetch('/api/rotator/'+_rotId+'/stop',{method:'POST'});
     const res=await r.json();
-    if (res.ok) window.UI?.showToast?.('■ Zatrzymano');
+    if (res.ok) window.UI?.showToast?.(I18n.t('rot_stopped'));
     else window.UI?.showToast?.('✗ '+(res.error||I18n.t('profile_error_fallback')),'error');
   } catch(e) { window.UI?.showToast?.('✗ '+e.message,'error'); }
 }

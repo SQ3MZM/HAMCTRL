@@ -6,7 +6,7 @@ Run: PYTHONIOENCODING=utf-8 python tests/test_server_messages.py   (needs node)
 import _root
 import ast, json, pathlib, re, subprocess, sys
 
-KEYS = ("msg", "message", "error", "warning", "reason", "text")
+KEYS = ("msg", "message", "error", "warning", "reason", "text", "testMsg")
 # Already English, or not a sentence
 SKIP = {"not authenticated", "user not found", "HTTP {}: {}", "HTTP {}", "pyaudio unavailable",
         "bad name {}", "{}: {}", "{} +{} QSO", "{}", "⛔ {}", "", "?"}
@@ -45,7 +45,7 @@ def collect(path):
 
 def wanted():
     want = {}
-    for f in ("webapp.py", "dxcluster.py", "auto_backup.py", "contest.py", "digi.py"):
+    for f in ("webapp.py", "dxcluster.py", "auto_backup.py", "contest.py", "digi.py", "tunnel_manager.py"):
         for s, line in collect(f).items():
             if s not in SKIP: want.setdefault(s, f"{f}:{line}")
     return want

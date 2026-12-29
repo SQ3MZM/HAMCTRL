@@ -243,6 +243,9 @@ ok("open contest takes the contact", (b1["contest_id"], b1["stx"], b1["my_call"]
 q.add_qso("u9", {**b1, "qso_date": "20270102", "time_on": "100000"})
 ok("next number after it", fill(band="40m", mode="RTTY")["stx"] == 2)
 ok("other band or mode: normal log", "contest_id" not in fill(band="30m", mode="RTTY") and "contest_id" not in fill(band="20m", mode="FT8"))
+last = q.add_qso("u9", {**fill(band="40m", mode="RTTY"), "call": "OK2AA", "band": "40m", "mode": "RTTY", "qso_date": "20270102", "time_on": "100500"})
+q.delete_qso("u9", last["id"]); ok("a number once sent is not given again", (last["stx"], fill(band="20m", mode="RTTY")["stx"]) == ("2", 3))
+q.delete_all("u9", N); ok("empty contest starts from 001", fill(band="20m", mode="RTTY")["stx"] == 1)
 q.contest_set("u9", N, open=False)
 ok("contest ended: normal log", "contest_id" not in fill(band="20m", mode="RTTY"))
 

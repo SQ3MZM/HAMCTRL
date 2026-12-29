@@ -98,7 +98,7 @@ CREATE TABLE IF NOT EXISTS qso (
 
 -- One contest entry of one operator. def = the rules frozen at the start
 -- (contest.py), my = own values of the exchange, station = data for the log
--- sent to the organiser. Its contacts are the qso rows with this contest_id.
+-- sent to the organiser, nrs = highest number per band of deleted contacts. Its contacts are the qso rows with this contest_id.
 CREATE TABLE IF NOT EXISTS contest (
     id       TEXT PRIMARY KEY,
     user_id  TEXT NOT NULL,
@@ -109,7 +109,8 @@ CREATE TABLE IF NOT EXISTS contest (
     my       TEXT DEFAULT '{}',
     station  TEXT DEFAULT '{}',
     started  TEXT NOT NULL,
-    ended    TEXT DEFAULT ''
+    ended    TEXT DEFAULT '',
+    nrs      TEXT DEFAULT ''
 );
 
 -- Contest templates made by the operators
@@ -268,8 +269,27 @@ def _migrate(conn: sqlite3.Connection) -> None:
         if col not in existing:
             conn.execute(f"ALTER TABLE qso ADD COLUMN {col} {decl}")
             print(f"[qso_db] migration: added column '{col}'", flush=True)
+    if "nrs" not in {row[1] for row in conn.execute("PRAGMA table_info(contest)")}:
+        conn.execute("ALTER TABLE contest ADD COLUMN nrs TEXT DEFAULT ''")
     conn.execute("CREATE INDEX IF NOT EXISTS idx_qso_contest ON qso(user_id, contest_id)")
     conn.commit()
+
+
+def _row(r) -> dict:
+    """A contact as stored, its bands always written like "20m"."""
+    d = dict(r)
+    for k in ("band", "band_rx"):
+        d[k] = str(d[k] or "").lower()
+    return d
+
+
+# A filter or a "worked before" question for one of these covers all of them
+_MODE_GROUPS = (("SSB", "USB", "LSB"), ("CW", "CW-R"), ("RTTY", "RTTY-R"))
+
+
+def mode_group(mode) -> tuple:
+    m = str(mode or "").upper()
+    return next((g for g in _MODE_GROUPS if m in g), (m,))
 
 
 # ── CRUD ──────────────────────────────────────────────────────────────────────
@@ -307,7 +327,7 @@ def add_qsos_bulk(user_id: str, qsos: list) -> dict:
                     skipped += 1
                     continue
 
-                _band = str(data.get("band", "")).upper()
+                _band = str(data.get("band") or "").strip().lower()
                 _mode = str(data.get("mode", "")).upper()
                 _date = str(data.get("qso_date", now[:8]))
                 _time = str(data.get("time_on", "000000"))
@@ -325,7 +345,7 @@ def add_qsos_bulk(user_id: str, qsos: list) -> dict:
                     _tmin = -999
                 existing = conn.execute(
                     "SELECT time_on, contest_id, stx FROM qso WHERE user_id=? AND UPPER(call)=? "
-                    "AND UPPER(band)=? AND UPPER(mode)=? AND qso_date=?",
+                    "AND LOWER(band)=? AND UPPER(mode)=? AND qso_date=?",
                     (user_id, call, _band, _mode, _date)
                 ).fetchall()
                 is_dupe = False
@@ -366,7 +386,7 @@ def add_qsos_bulk(user_id: str, qsos: list) -> dict:
                     "sat_name":      str(data.get("sat_name", "")).upper(),
                     "sat_mode":      str(data.get("sat_mode", "")).upper(),
                     "freq_rx":       str(data.get("freq_rx", "")),
-                    "band_rx":       str(data.get("band_rx", "")),
+                    "band_rx":       str(data.get("band_rx") or "").lower(),
                     **{k: str(data.get(k, "")) for k in _EXTRA_FIELDS},
                     **{k: _contest_value(k, data.get(k)) for k in _CONTEST_FIELDS},
                 }
@@ -415,7 +435,8 @@ def adif_freq(freq, band="") -> str:
 
 @_locked
 def add_qso(user_id: str, data: dict) -> dict:
-    """Add a QSO to the database. Returns the saved QSO with its id."""
+    """Add a QSO to the database. Returns the saved QSO with its id, or the
+    one already there with duplicate=True (nothing was saved then)."""
     globals().pop("_WORKED_CACHE", None)   # new QSO — invalidate the worked-calls cache
     conn = _get_conn()
     qso_id    = str(uuid.uuid4())
@@ -445,17 +466,20 @@ def add_qso(user_id: str, data: dict) -> dict:
     # band/mode minutes later is vanishingly rare in practice, and a
     # parsing hiccup here fails OPEN - i.e. still logs the QSO - rather
     # than ever silently dropping a real one).
-    band = data.get("band", "")
-    mode = data.get("mode", "")
+    band = str(data.get("band") or "").strip().lower()
+    mode = data.get("mode") or ""
     contest_id = _contest_value("contest_id", data.get("contest_id"))
     # In a contest only a double click is stopped - a real second contact is
     # kept (marked as a duplicate there), because its number has been sent.
-    _DUP_WINDOW_S = 20 if contest_id and data.get("source") != "auto" else 300
+    # The same outside a contest, except FT8/FT4: there the automation and the
+    # LOG button may both save one contact.
+    _DUP_WINDOW_S = 300 if data.get("source") == "auto" or (
+        not contest_id and mode.upper() in ("FT8", "FT4")) else 20
     try:
-        _new_dt = datetime.strptime(qso_date + time_on, "%Y%m%d%H%M%S")
+        _new_dt = datetime.strptime(qso_date + time_on.ljust(6, "0"), "%Y%m%d%H%M%S")
         _dup_row = None
         _candidates = conn.execute(
-            "SELECT * FROM qso WHERE user_id=? AND UPPER(call)=? AND band=? AND mode=? "
+            "SELECT * FROM qso WHERE user_id=? AND UPPER(call)=? AND LOWER(band)=? AND mode=? "
             "AND contest_id=? ORDER BY qso_date DESC, time_on DESC LIMIT 5",
             (user_id, call, band, mode, contest_id)
         ).fetchall()
@@ -470,7 +494,7 @@ def add_qso(user_id: str, data: dict) -> dict:
               f"-> {len(_candidates)} same call+band+mode row(s) found")
         for _r in _candidates:
             try:
-                _existing_dt = datetime.strptime(_r["qso_date"] + _r["time_on"], "%Y%m%d%H%M%S")
+                _existing_dt = datetime.strptime(_r["qso_date"] + _r["time_on"].ljust(6, "0"), "%Y%m%d%H%M%S")
             except (ValueError, TypeError):
                 print(f"[qso_db] dup-check: existing row {_r['id']} has "
                       f"unparseable qso_date/time_on ({_r['qso_date']!r}/{_r['time_on']!r})")
@@ -485,7 +509,7 @@ def add_qso(user_id: str, data: dict) -> dict:
         if _dup_row is not None:
             print(f"[qso_db] duplicate QSO suppressed: {call} {band} {mode} "
                   f"within {_DUP_WINDOW_S}s of an existing entry ({_dup_row['id']})")
-            return dict(_dup_row)
+            return {**_row(_dup_row), "duplicate": True}
     except (ValueError, TypeError) as _e:
         print(f"[qso_db] dup-check: skipped (fail-open), could not parse "
               f"qso_date/time_on: {_e}")
@@ -498,9 +522,9 @@ def add_qso(user_id: str, data: dict) -> dict:
         "qso_date":      qso_date,
         "time_on":       time_on,
         "time_off":      time_off,
-        "band":          data.get("band", ""),
-        "mode":          data.get("mode", ""),
-        "freq":          _normalize_freq_mhz(data.get("freq", ""), data.get("band", "")),
+        "band":          band,
+        "mode":          mode,
+        "freq":          _normalize_freq_mhz(data.get("freq", ""), band),
         "rst_sent":      data.get("rst_sent", "599"),
         "rst_rcvd":      data.get("rst_rcvd", "599"),
         "gridsquare":    (data.get("gridsquare") or "").upper(),
@@ -645,7 +669,22 @@ def get_qso(user_id: str, qso_id: str, is_admin: bool = False) -> dict | None:
     else:
         row = conn.execute(
             "SELECT * FROM qso WHERE id=? AND user_id=?", (qso_id, user_id)).fetchone()
-    return dict(row) if row else None
+    return _row(row) if row else None
+
+
+def valid_date(s) -> bool:
+    try:
+        return len(str(s)) == 8 and bool(datetime.strptime(str(s), "%Y%m%d"))
+    except ValueError:
+        return False
+
+
+def valid_time(s) -> bool:
+    s = str(s or "")
+    try:
+        return len(s) in (4, 6) and s.isdigit() and bool(datetime.strptime(s.ljust(6, "0"), "%H%M%S"))
+    except ValueError:
+        return False
 
 
 @_locked
@@ -659,13 +698,23 @@ def update_qso(user_id: str, qso_id: str, data: dict, is_admin: bool = False) ->
         # translate.
         raise ValueError("Brak znaku wywoławczego")
 
+    old = get_qso(user_id, qso_id, is_admin)
+    if not old:
+        return False
+    new = {k: str(data.get(k) or "").strip() for k in ("qso_date", "time_on", "band", "mode")}
+    if any(new[k] != old[k] and not good for k, good in (
+            ("qso_date", valid_date(new["qso_date"])), ("time_on", valid_time(new["time_on"])))):
+        raise ValueError("Podaj poprawną datę i godzinę")
+    if any(old[k] and not new[k] for k in ("band", "mode")):
+        raise ValueError("Podaj pasmo i tryb")
+
     fields = {
         "call":          call,
         "qso_date":      data.get("qso_date", ""),
         "time_on":       data.get("time_on", ""),
         "time_off":      data.get("time_off", data.get("time_on", "")),
-        "band":          data.get("band", ""),
-        "mode":          data.get("mode", ""),
+        "band":          new["band"].lower(),
+        "mode":          new["mode"],
         "freq":          _normalize_freq_mhz(data.get("freq", ""), data.get("band", "")),
         "rst_sent":      data.get("rst_sent", "599"),
         "rst_rcvd":      data.get("rst_rcvd", "599"),
@@ -679,8 +728,8 @@ def update_qso(user_id: str, qso_id: str, data: dict, is_admin: bool = False) ->
         "sat_mode":      (data.get("sat_mode") or "").strip().upper(),
         "freq_rx":       data.get("freq_rx", ""),
         "band_rx":       data.get("band_rx", ""),
-        **{k: data.get(k, "") for k in _EXTRA_FIELDS},
-        # Only when sent: an edit in the normal log window must not wipe them
+        # Only when sent: an edit must not wipe what its window doesn't show
+        **{k: data[k] for k in _EXTRA_FIELDS if k in data},
         **{k: _contest_value(k, data[k]) for k in _CONTEST_FIELDS if k in data},
     }
     set_clause = ", ".join(f"{k}=:{k}" for k in fields)
@@ -704,23 +753,32 @@ def delete_all(user_id: str, log: str = "") -> int:
     with _conn_lock, _get_conn() as conn:
         cur = conn.execute("DELETE FROM qso WHERE user_id=?" + (f" AND {part}" if part else ""),
                            [user_id] + params)
+        _forget_numbers(conn, user_id)
         return cur.rowcount
+
+
+def _forget_numbers(conn, user_id):
+    """A contest without contacts starts from 001 again."""
+    conn.execute("UPDATE contest SET nrs='' WHERE user_id=? AND nrs<>'' AND NOT EXISTS "
+                 "(SELECT 1 FROM qso q WHERE q.user_id=contest.user_id AND q.contest_id=contest.id)", (user_id,))
 
 
 # ── Contests ──────────────────────────────────────────────────────────────────
 def _log_where(log):
-    """'normal' / 'contest' / a contest id / '' = everything."""
+    """'normal' / 'contest' / 'incomplete' / a contest id / '' = everything."""
     log = str(log or "")
     if log == "normal":
         return "contest_id=''", []
     if log == "contest":
         return "contest_id<>''", []
+    if log == "incomplete":
+        return "(band='' OR mode='' OR qso_date='' OR time_on='')", []
     return ("contest_id=?", [log]) if log and log != "all" else ("", [])
 
 
 def _contest_row(r) -> dict:
     d = dict(r)
-    for k in ("def", "my", "station"):
+    for k in ("def", "my", "station", "nrs"):
         d[k] = json.loads(d[k] or "{}")
     return d
 
@@ -802,7 +860,7 @@ def contest_qsos(user_id: str, cid: str) -> list:
     out = []
     for r in _get_conn().execute("SELECT * FROM qso WHERE user_id=? AND contest_id=? "
                                  "ORDER BY qso_date, time_on, created_at, rowid", (user_id, cid)):
-        d = dict(r)
+        d = _row(r)
         try:
             d["exch"] = json.loads(d["exch"] or "{}")
         except ValueError:
@@ -858,13 +916,19 @@ def tpl_delete(user_id: str, tid: str) -> bool:
 def delete_qso(user_id: str, qso_id: str, is_admin: bool = False) -> bool:
     """Delete a QSO. Returns True if it was deleted."""
     conn = _get_conn()
-    if is_admin:
-        cur = conn.execute("DELETE FROM qso WHERE id=?", (qso_id,))
-    else:
-        cur = conn.execute(
-            "DELETE FROM qso WHERE id=? AND user_id=?", (qso_id, user_id))
+    q = get_qso(user_id, qso_id, is_admin)
+    if not q:
+        return False
+    conn.execute("DELETE FROM qso WHERE id=?", (qso_id,))
+    if q["contest_id"] and str(q["stx"]).isdigit():
+        # The number has been sent: it must not be given to another station
+        c = contest_get(q["user_id"], q["contest_id"])
+        if c and int(q["stx"]) > c["nrs"].get(q["band"], 0):
+            conn.execute("UPDATE contest SET nrs=? WHERE user_id=? AND id=?",
+                         (json.dumps({**c["nrs"], q["band"]: int(q["stx"])}), q["user_id"], q["contest_id"]))
+        _forget_numbers(conn, q["user_id"])
     conn.commit()
-    return cur.rowcount > 0
+    return True
 
 
 @_locked
@@ -900,20 +964,12 @@ def worked_before(user_id: str, call: str, band: str = None, mode: str = None) -
     if not rows:
         return {"worked": False, "worked_band": False, "worked_mode": False,
                 "worked_all": False, "count": 0, "last_qso": None}
-    # "SSB" is a bucket, not a real stored mode value - QSOs made on
-    # voice are saved with the radio's actual CI-V mode (USB/LSB), never
-    # literally "SSB". Callers that want a voice-vs-CW distinction
-    # (regardless of which sideband) pass mode="SSB" and get both matched.
-    mode_set = {"USB", "LSB"} if (mode or "").upper() == "SSB" else ({mode} if mode else set())
-    worked_band = False
-    worked_mode = False
-    worked_all  = False
-    if band:
-        worked_band = any(r["band"] == band for r in rows)
-    if mode_set:
-        worked_mode = any(r["mode"] in mode_set for r in rows)
-    if band and mode_set:
-        worked_all = any(r["band"] == band and r["mode"] in mode_set for r in rows)
+    band = (band or "").lower()
+    modes = mode_group(mode) if mode else ()
+    on_band = [r for r in rows if band and (r["band"] or "").lower() == band]
+    worked_band = bool(on_band)
+    worked_mode = any((r["mode"] or "").upper() in modes for r in rows)
+    worked_all  = any((r["mode"] or "").upper() in modes for r in on_band)
     last = rows[0]
     return {
         "worked":       True,
@@ -950,12 +1006,13 @@ def _filter_where(user_id, is_admin, filter_uid, _get):
         params.append(f"%{str(_get('call')).upper()}%")
 
     if _get("band"):
-        where.append("band=?")
-        params.append(str(_get("band")))
+        where.append("LOWER(band)=?")
+        params.append(str(_get("band")).lower())
 
     if _get("mode"):
-        where.append("mode=?")
-        params.append(str(_get("mode")))
+        modes = mode_group(_get("mode"))
+        where.append(f"UPPER(mode) IN ({','.join('?' * len(modes))})")
+        params.extend(modes)
 
     part, more = _log_where(_get("log"))
     if part:
@@ -1073,6 +1130,10 @@ def list_qsos(user_id: str, is_admin: bool = False, filter_uid: str = None,
     _SORT_COLS = {"qso_date", "call", "band", "mode", "freq", "created_at"}
     if sort not in _SORT_COLS:
         sort = "qso_date"
+    # Text columns holding numbers: 7.1 comes before 14.2, 70cm before 2m
+    order = {"freq": "CAST(freq AS REAL)",
+             "band": "CAST(band AS REAL) / CASE WHEN LOWER(band) LIKE '%mm' THEN 1000 "
+                     "WHEN LOWER(band) LIKE '%cm' THEN 100 ELSE 1 END"}.get(sort, sort)
 
     where, params = _filter_where(user_id, is_admin, filter_uid, _get)
 
@@ -1095,7 +1156,7 @@ def list_qsos(user_id: str, is_admin: bool = False, filter_uid: str = None,
 
     rows = conn.execute(
         f"SELECT * FROM qso {where_sql} "
-        f"ORDER BY {sort} {direction}, time_on {direction} "
+        f"ORDER BY {order} {direction}, time_on {direction}, rowid {direction} "
         f"LIMIT ? OFFSET ?",
         params + [per, (page - 1) * per]
     ).fetchall()
@@ -1104,7 +1165,7 @@ def list_qsos(user_id: str, is_admin: bool = False, filter_uid: str = None,
         "total": total,
         "page":  page,
         "per":   per,
-        "qsos":  [dict(r) for r in rows],
+        "qsos":  [_row(r) for r in rows],
     }
 
 
@@ -1158,8 +1219,12 @@ def worked_calls(user_id: str, is_admin: bool = False,
 
 def adif_mode(mode: str) -> tuple:
     """(MODE, SUBMODE): in ADIF the PSK speeds are submodes of PSK, JTTY of MFSK,
-    USB and LSB of SSB."""
+    USB and LSB of SSB. It has no reversed or DATA variants of a mode."""
     m = str(mode or "").upper()
+    m = {"CW-R": "CW", "RTTY-R": "RTTY", "USB-D": "USB", "LSB-D": "LSB",
+         "PKTUSB": "USB", "PKTLSB": "LSB"}.get(m, m)
+    if m in ("CW", "RTTY"):
+        return m, ""
     if m in ("USB", "LSB"):
         return "SSB", m
     if m == "JTTY":

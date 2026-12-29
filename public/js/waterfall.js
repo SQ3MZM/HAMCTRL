@@ -152,25 +152,6 @@ function init() {
     ro.observe(roTarget);
   }
 
-  // FIX - restoring the persisted span used to happen ONLY in a
-  // separate 'app:ready' listener below, which can fire BEFORE this init()
-  // (and therefore before #wf-btn-span even exists in the DOM, since
-  // init() itself is what's gated on the canvases existing) - that
-  // listener's own _updateSoftkeys() call (inside setSpan()) then found
-  // the button not-yet-rendered and silently skipped it, leaving the
-  // <select> with no option selected (blank) until the user manually
-  // changed the span themselves. Restoring here instead guarantees
-  // lastMeta.spanHz is already correct by the time _updateSoftkeys() below
-  // runs, which is only reached after the canvases (hence the rest of
-  // this panel's DOM) are confirmed present.
-  const _savedSpan = parseInt(localStorage.getItem('wf_span_hz'), 10);
-  if (_savedSpan) {
-    lastMeta.spanHz = _savedSpan;
-    const _center = lastMeta.centerHz || (S?.freq || 14205000);
-    lastMeta.loHz = _center - _savedSpan / 2;
-    lastMeta.hiHz = _center + _savedSpan / 2;
-  }
-
   _updateSoftkeys();
   drawAxis();
   start();
@@ -336,7 +317,12 @@ function handleScopeData(msg) {
     updateSourceBadge();
   }
   if (msg.centerHz != null) lastMeta.centerHz = msg.centerHz;
-  if (msg.spanHz   != null) lastMeta.spanHz   = msg.spanHz;
+  if (msg.spanHz != null && msg.spanHz !== lastMeta.spanHz) {
+    // Changed by the TRX holder or on the radio itself
+    lastMeta.spanHz = msg.spanHz;
+    _peakHold = null;
+    _updateSoftkeys();
+  }
   if (msg.loHz     != null) lastMeta.loHz     = msg.loHz;
   if (msg.hiHz     != null) lastMeta.hiHz     = msg.hiHz;
   if (msg.mode     != null) lastMeta.mode     = msg.mode;
@@ -904,18 +890,9 @@ async function startScope(port, civAddr) {
 }
 
 // ── Softkeys & Controls API ───────────────────────────────────────────────────
+// The span belongs to the radio, one for everybody: the server accepts it only
+// from the TRX holder, and the menu always shows what the radio reports.
 async function setSpan(spanHz) {
-  localStorage.setItem('wf_span_hz', String(spanHz));
-  lastMeta.spanHz = spanHz;
-  const center = lastMeta.centerHz || (S?.freq || 14205000);
-  lastMeta.loHz = center - spanHz / 2;
-  lastMeta.hiHz = center + spanHz / 2;
-
-  const sel = document.getElementById('wf-span-select');
-  if (sel) sel.value = String(spanHz);
-  _updateSoftkeys();
-  drawAxis();
-
   try {
     const token = localStorage.getItem('token');
     const r = await fetch('/api/scope/span', {
@@ -926,12 +903,25 @@ async function setSpan(spanHz) {
     });
     const data = await r.json();
     if (data.ok) {
+      localStorage.setItem('wf_span_hz', String(spanHz));
       window.UI?.showToast?.(`Span waterfall: ${spanHz/1000}kHz`, 'info');
-      _peakHold = null;
+    } else {
+      window.UI?.showToast?.(data.error || data.message || I18n.t('status_error_generic'), 'error');
     }
   } catch(e) {
     console.warn('[wf] setSpan error:', e);
   }
+  _updateSoftkeys();
+}
+
+// Called on every radio_lock_state: this user's own span is set when they
+// take the TRX, never by just opening the page.
+let _holding = false;
+function onLock(mine) {
+  const taken = mine && !_holding;
+  _holding = mine;
+  const saved = parseInt(localStorage.getItem('wf_span_hz'), 10);
+  if (taken && saved && source === 'radio' && saved !== lastMeta.spanHz) setSpan(saved);
 }
 
 function setPeakHold(enabled) {
@@ -967,7 +957,8 @@ async function setScopeMode(target) {
         ? I18n.t('wf_center')
         : I18n.t('wf_fixed'), 'info');
     } else {
-      window.UI?.showToast?.(I18n.t('wf_mode_err'), 'error');
+      window.UI?.showToast?.(r.status === 403 ? data.error : I18n.t('wf_mode_err'), 'error');
+      _updateSoftkeys();
     }
   } catch(e) {
     console.warn('[wf] setScopeMode error:', e);
@@ -1003,10 +994,15 @@ function _updateSoftkeys() {
   }
   const btnSpan = document.getElementById('wf-btn-span');
   if (btnSpan) {
-    // <select> teraz, nie <button> - synchronizujemy wartosc wybrana w
-    // menu z aktualnym spanem (np. po przywroceniu z localStorage albo
-    // po zmianie z poziomu cycleSpan/klawiatury), zamiast tekstu przycisku.
-    btnSpan.value = String(lastMeta.spanHz || 20000);
+    // A span outside the menu (Fixed mode: any width) gets its own entry
+    const span = String(lastMeta.spanHz || 20000);
+    btnSpan.querySelector('option[data-own]')?.remove();
+    if (![...btnSpan.options].some(o => o.value === span)) {
+      const o = new Option(`SPAN: ${+(span / 1000).toFixed(1)}k`, span);
+      o.dataset.own = '1'; o.hidden = true;
+      btnSpan.add(o);
+    }
+    btnSpan.value = span;
   }
   const btnPeak = document.getElementById('wf-btn-peak');
   if (btnPeak) {
@@ -1067,7 +1063,7 @@ function toggleCollapse() {
 window.Waterfall = {
   init, handleScopeData, handleFilterWidth, startScope, updateSourceBadge, stop,
   setSpan, setPeakHold, toggleFullscreen, toggleCollapse, onPowerReset, resize,
-  setScopeMode, togglePeak, toggleSpots, setSpeed, setRefLevel
+  setScopeMode, togglePeak, toggleSpots, setSpeed, setRefLevel, onLock
 };
 
 window.addEventListener('app:ready', () => {
@@ -1077,17 +1073,6 @@ window.addEventListener('app:ready', () => {
   }
 });
 document.addEventListener('DOMContentLoaded', () => setTimeout(init, 300));
-
-window.addEventListener('app:ready', () => {
-  // init() already restores the DISPLAYED softkey from localStorage (see
-  // its own comment) regardless of event ordering - this handler's job is
-  // just to push the restored span to the SERVER (shared scope config),
-  // which setSpan()'s own fetch call does. #wf-span-select was removed
-  // 2026-10-17 (replaced by the #wf-btn-span softkey) - no longer queried here.
-  const saved = parseInt(localStorage.getItem('wf_span_hz'), 10);
-  if (!saved) return;
-  setSpan(saved);
-});
 
 })();
 

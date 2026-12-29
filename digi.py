@@ -82,6 +82,7 @@ class Digi:
         self._queue = ""
         self._tx_ws, self._tx_uid = None, None
         self.tx_task = None
+        self._ending = False                   # this transmission takes no more text
 
     # ── state ────────────────────────────────────────────────────────
     def tx_f(self):
@@ -264,7 +265,8 @@ class Digi:
             why = await self.split_wrong(b)
             if why:
                 return why
-        await rig.set_split(on)
+        if await rig.set_split(on) is False:
+            return "Radio nie przyjęło zmiany: SPLIT"
         await self.app.hub.broadcast({"type": "split", "split": on, "freqB": rig.freq_b})
         return ""
 
@@ -300,6 +302,9 @@ class Digi:
         if self.tx_on:
             if uid != self._tx_uid:
                 return "Trwa nadawanie"
+            if self._ending or self.tx_stop:   # too late for this one: a new transmission right after it
+                await asyncio.wait({self.tx_task})
+                return "Trwa nadawanie" if self.tx_on else await self.send(ws, uid, text)
             if len(self._queue) + len(clean) <= MAX_QUEUE:
                 self._queue += ("\n" if mode == "JTTY" else " ") + clean     # a JTTY message has an end
             return ""
@@ -318,7 +323,7 @@ class Digi:
             if self.tx_on or app.rig.ptt:       # somebody was faster
                 return "Trwa nadawanie — najpierw je zatrzymaj"
         self._queue, self._tx_ws, self._tx_uid = clean, ws, uid
-        self.tx_on, self.tx_stop = True, False
+        self.tx_on, self.tx_stop, self._ending = True, False, False
         self.tx_task = asyncio.ensure_future(self._transmit())
         return ""
 
@@ -416,32 +421,39 @@ class Digi:
                 await self.send_state()
                 await self._show("\n", tx=True)
                 t0, i = time.monotonic(), 0
-                for pcm, chars in self._frames():
-                    if self.tx_stop or not app.rig.ptt:
-                        break
-                    # the operator has left or lost the radio: stop
-                    if self._tx_ws not in app.online_users:
-                        gone = gone or time.monotonic()
-                        if time.monotonic() - gone > app._PTT_GONE_S:
+                more = True
+                while more:
+                    more = False
+                    for pcm, chars in self._frames():
+                        if self.tx_stop or not app.rig.ptt:
                             break
+                        # the operator has left or lost the radio: stop
+                        if self._tx_ws not in app.online_users:
+                            gone = gone or time.monotonic()
+                            if time.monotonic() - gone > app._PTT_GONE_S:
+                                break
+                        else:
+                            gone = None
+                            if i % 500 == 0:
+                                app.touch_activity(self._tx_uid)
+                        if app.radio_lock.get("user_id") != holder:
+                            break                          # released or taken over
+                        audio.feed_tx_pcm(pcm)
+                        if chars:
+                            await self._show(chars, tx=True)
+                        i += 1
+                        delay = t0 + (i - 5) * 0.02 - time.monotonic()
+                        if delay > 0:
+                            await asyncio.sleep(delay)
                     else:
-                        gone = None
-                        if i % 500 == 0:
-                            app.touch_activity(self._tx_uid)
-                    if app.radio_lock.get("user_id") != holder:
-                        break                          # released or taken over
-                    audio.feed_tx_pcm(pcm)
-                    if chars:
-                        await self._show(chars, tx=True)
-                    i += 1
-                    delay = t0 + (i - 5) * 0.02 - time.monotonic()
-                    if delay > 0:
-                        await asyncio.sleep(delay)
-                else:
-                    await asyncio.sleep(0.14)          # let the last frames play out
+                        await asyncio.sleep(0.14)      # let the last frames play out
+                        more = bool(self._queue) and not self.tx_stop and app.rig.ptt    # added meanwhile
+                        t0, i = time.monotonic(), 0
+                self._ending = True
             except Exception as e:
                 print(f"[digi] TX error: {type(e).__name__}: {e}", flush=True)
             finally:
+                self._ending = True
                 self._queue = ""
                 try:
                     while True:

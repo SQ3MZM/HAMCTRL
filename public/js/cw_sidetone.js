@@ -139,6 +139,8 @@ window.CwSidetone = (function() {
   }
 
   function handleWS(msg) {
+    // Sending was cut short: the rest of the scheduled text must not play.
+    if (msg.type === 'cw_stopped' || msg.type === 'cw_error') { _stopTone(); return; }
     if (msg.type !== 'cw_tx_start') return;
     if (!_enabled) return;
     _schedule(msg.text || '', msg.wpm || 18);

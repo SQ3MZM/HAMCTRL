@@ -5,7 +5,7 @@ simulated clock with a fake radio - nothing is transmitted.
 Run: PYTHONIOENCODING=utf-8 python tests/test_ft8_timing.py   (a few seconds)
 """
 import _root
-import asyncio, queue, random, sys, time, types
+import asyncio, heapq, queue, random, sys, time, types
 from unittest.mock import AsyncMock, MagicMock
 import numpy as np
 import webapp, qso_engine, ft8_encoder, ft4_encoder
@@ -22,6 +22,8 @@ class Loop(asyncio.SelectorEventLoop):
     vt = 0.0
     def time(self): return self.vt
     def _run_once(self):
+        while self._scheduled and self._scheduled[0]._cancelled:     # or select() would really wait for the next one
+            heapq.heappop(self._scheduled)._scheduled = False; self._timer_cancelled_count -= 1
         if not self._ready and self._scheduled: self.vt = max(self.vt, self._scheduled[0]._when)
         super()._run_once()
     def run_in_executor(self, ex, fn, *a):
@@ -39,7 +41,7 @@ class Audio:
 class Rig:
     freq = 14074000; sim = True; ptt = False
     def __init__(s): s.log = []
-    async def set_ptt(s, on): s.log.append((time.time() - T0, on))
+    async def set_ptt(s, on): s.ptt = on; s.log.append((time.time() - T0, on))
 
 def app(mode="FT8"):
     b = MagicMock(); b.hub, b.rig, b.audio, b.cfg = Hub(), Rig(), Audio(), {"audio": {}}
@@ -49,14 +51,14 @@ def app(mode="FT8"):
     b._auto_seq_enabled = b._ft8_operator_present = True; b._cq_calling = False; b._cq_task = None
     b._ft8_decode_mode, b._ft8_tx_period, b._ft8_tx_freq_hz, b._ft8_rx_freq_hz, b._ft8_tx_frozen = mode, 1, 1500, 1500, True
     b._autoqso_tx_seq, b._qso_period_locked, b._ft8_tx_abort, b._pre_pcm_cache, b._ft8_on_air = 0, False, False, None, None
-    b._last_auto_tx_action = b._last_auto_tx_key = b._cq_decision_task = None; b._cq_candidates = {}; b._autoqso_uid = "u1"
+    b._last_auto_tx_action = b._cq_decision_task = None; b._cq_candidates = {}; b._final_tx_seq = None; b._autoqso_uid = "u1"; b._can_control_radio = lambda *a: (True, ""); b._has_perm = lambda *a: True
     b._call_last_heard, b._ft8_early_open, b._ft8_tx_lock, b.VERBOSE = {}, False, asyncio.Lock(), False
     b._is_band_allowed = lambda *a: True; b._is_split_cross_band = AsyncMock(return_value=(False, "", ""))
-    b._apply_fake_split_before_tx = AsyncMock(); b._restore_fake_split_after_tx = AsyncMock(); b._sync_ap_hints = AsyncMock()
+    b._auto_band, b._auto_skip, b._fake_split_state, b._fake_split_enabled = None, set(), None, False; b._apply_fake_split_before_tx = AsyncMock(); b._restore_fake_split_after_tx = AsyncMock(); b._sync_ap_hints = AsyncMock()
     b._log_completed_auto_qso = AsyncMock(); b._process_tx_freeze_rx_follow = AsyncMock()
     b._cut_start = W._cut_start; b._format_report = W._format_report
     for m in ("_ft8_tx_sequence", "_ft8_tx_sequence_inner", "_reserve_tx_seq", "_period_from_epoch", "_period_for_call", "_send_auto_tx",
-              "_dispatch_auto_reply", "_check_retry_or_giveup", "_process_auto_qso", "_decide_best_caller", "_stop_cq_calling", "_ft8_rx_loop"):
+              "_dispatch_auto_reply", "_check_retry_or_giveup", "_process_auto_qso", "_decide_best_caller", "_stop_cq_calling", "_ft8_rx_loop", "_cq_calling_loop", "_auto_band_tick", "_auto_start_here", "_skip_partner", "_fake_split_plan"):
         setattr(b, m, types.MethodType(getattr(W, m), b))
     return b
 class WS(str): send_json = AsyncMock()
@@ -182,6 +184,32 @@ async def after_log():
     ok("contact already logged, he still repeats his report: RR73 again each time, silence after 73",
        sent(b) == ["SP1A SQ3MZM RR73"] * 3 and on(b) == [base + 15, base + 45, base + 75], (sent(b), on(b), base, logged))
 
+async def closing():
+    """The last message of a contact goes out before anybody else is answered."""
+    def start(items, state="-05"):
+        base = int((time.time() - T0) // 30 + 2) * 30; b = app()
+        async def log(m): b._qso_engine.abort_qso()
+        b._log_completed_auto_qso = log; b._call_last_heard["SP1A"] = T0 + base - 18
+        attach(b, Rx([(base + t, d) for t, d in items])); b._qso_engine.start_qso("SP1A"); b._qso_engine.partner_report_sent = state
+        return base, b, asyncio.create_task(b._ft8_rx_loop())
+    webapp.qso_db.worked_before = lambda uid, call: {"worked": False}
+    want = ["SP1A SQ3MZM RR73", "DL1B SQ3MZM -10"]
+    for name, items in (("together", [(14.2, dec("SQ3MZM SP1A R-12")), (14.25, dec("SQ3MZM DL1B JO31")), (14.3, stats(2))]),
+                        ("both early", [(11.9, dec("SQ3MZM SP1A R-12", True)), (12, dec("SQ3MZM DL1B JO31", True)), (14.3, stats(2))]),
+                        ("decoded in our window", [(15.8, dec("SQ3MZM SP1A R-12")), (15.9, dec("SQ3MZM DL1B JO31")), (16, stats(2))])):
+        base, b, task = start(items); await at(base + 74); task.cancel()
+        ok(f"another station calls with his last report ({name}): RR73 first, then the other", sent(b)[:2] == want and abs(on(b)[0] - base - 15) < 1.5 and on(b)[1] == base + 45, (sent(b), on(b), base))
+    again = [(14.2, dec("SQ3MZM SP1A R-12")), (14.25, dec("SQ3MZM DL1B JO31")), (14.3, stats(2)), (44.2, dec("SQ3MZM DL1B JO31")), (44.3, stats(1)), (74.2, dec("SQ3MZM DL1B R-03")), (74.3, stats(1))]
+    base, b, task = start(again); await at(base + 100); task.cancel()
+    ok("the other one calls again meanwhile: one answer, then his RR73", sent(b) == want + ["DL1B SQ3MZM RR73"] and on(b) == [base + 15, base + 45, base + 75], (sent(b), on(b), base))
+    base, b, task = start([(14.2, dec("SQ3MZM SP1A RR73")), (14.25, dec("SQ3MZM DL1B JO31")), (14.3, stats(2))]); await at(base + 74); task.cancel()
+    ok("the same with our 73", sent(b)[:2] == ["SP1A SQ3MZM 73", want[1]], (sent(b), on(b), base))
+    for t in (14.8, 20):
+        base, b, task = start(again[:3]); await at(base + t); await W._ws_msg(b, {"type": "ft8_tx_stop"}, ws, "operator"); n = len(sent(b)); await asyncio.sleep(70); task.cancel()
+        ok(f"STOP TX {'before' if t < 15 else 'during'} the RR73: the waiting station is not answered either", len(sent(b)) == n and b._qso_engine.partner_call is None, (sent(b), on(b), base))
+    base, b, task = start(again[:3]); await at(base + 14.9); b._call_last_heard["F5XX"] = T0 + base + 14; await press(b, "F5XX", "JO72"); await asyncio.sleep(50); task.cancel()
+    ok("a station chosen by hand at that moment wins", b._qso_engine.partner_call == "F5XX" and "DL1B SQ3MZM -10" not in sent(b), (sent(b), on(b), base))
+
 async def callers():
     base = int((time.time() - T0) // 30 + 2) * 30
     b = app(); attach(b, Rx([(base + 11.9, dec("SQ3MZM DL1B JO31", True, -20)), (base + 14.2, dec("SQ3MZM OK1AA JN79", False, 5)), (base + 14.3, stats(2))]))
@@ -210,9 +238,88 @@ async def stopped():
         await at(base + 3); await press(b, "SP1A", "JO72"); await asyncio.sleep(5); change(b); await asyncio.sleep(20)
         ok(f"{name} while waiting for the window: nothing is sent", on(b) == [], (on(b), base))
 
+async def click(b, call, msg, ep): await W._ws_msg(b, {"type": "ft8_start_auto_qso", "callDe": call, "message": msg, "recvEpoch": ep, "snr": -10}, ws, "operator")
+def real_log(b):
+    rows = []; b._log_completed_auto_qso = types.MethodType(W._log_completed_auto_qso, b); b._contest_fill = lambda *a: None; b._send_user = AsyncMock(); b._upload_qso = lambda *a: None
+    b._call_grid_cache = {}; webapp.qso_db.add_qso = lambda u, q: (rows.append(q), dict(q))[1]; return rows
+def bands(b): b._get_band_for_freq = lambda hz: "20m" if hz > 1e7 else "40m"
+def soon(): return int((time.time() - T0) // 30 + 2) * 30
+
+async def clicked_end():
+    webapp.qso_db.worked_before = lambda u, c: {"worked": False}
+    for m, want in (("R-12", "RR73"), ("RR73", "73")):
+        base = soon(); b = app(); rows = real_log(b); await at(base + 14.5); attach(b, Rx([(base + 44.2, dec("SQ3MZM DL1B JO31")), (base + 44.3, stats(1))]))
+        t = asyncio.create_task(b._ft8_rx_loop()); await click(b, "SP1A", "SQ3MZM SP1A " + m, T0 + base + 14.2); await at(base + 58); t.cancel()
+        ok(f"'{m}' clicked: answered, logged, and the next caller is answered", sent(b) == ["SP1A SQ3MZM " + want, "DL1B SQ3MZM -10"] and [r["call"] for r in rows] == ["SP1A"], (sent(b), rows))
+
+async def other_band():
+    for name, cq in (("CQ", True), ("call", False)):
+        base = soon(); b = app(); bands(b); b._call_last_heard["SP1A"] = T0 + base + 14; fr = []; key = b.rig.set_ptt
+        async def ptt(on): (fr.append(b.rig.freq) if on else None); await key(on)
+        b.rig.set_ptt = ptt; attach(b, Rx([(base + 15 * k + 14.3, stats(1)) for k in range(1, 12)])); t = [asyncio.create_task(b._ft8_rx_loop()), asyncio.create_task(ticks(b))]
+        await at(base + 14.6); await press(b, "CQ" if cq else "SP1A", "JO72"); await at(base + 35); b.rig.freq = 14090000; await at(base + 80); n = len(fr); b.rig.freq = 7074000; await at(base + 170)
+        ok(f"{name}: goes on after tuning within the band, ends on another band", n >= 2 and 14090000 in fr and 7074000 not in fr and not b._cq_calling and b._qso_engine.state == "IDLE", (fr, n))
+        await press(b, "CQ", "JO72"); await asyncio.sleep(40); ok(f"{name}: started again there, it works", 7074000 in fr and b._cq_calling, fr); b._stop_cq_calling(); [x.cancel() for x in t]
+async def ticks(b):
+    while True: await asyncio.sleep(.5); await b._auto_band_tick()
+
+async def given_up():
+    webapp.qso_db.worked_before = lambda u, c: {"worked": False}
+    base = soon(); b = app(); b._call_last_heard["SP1A"] = T0 + base + 14; real_log(b)
+    attach(b, Rx([(base + 30 * k + 14.2, dec("SQ3MZM SP1A -10")) for k in range(1, 5)] + [(base + 104.25, dec("SQ3MZM DL1B JO31")), (base + 104.3, stats(2))]))
+    t = asyncio.create_task(b._ft8_rx_loop()); await at(base + 14.6); await press(b, "SP1A", "JO72"); await at(base + 50); await W._ws_msg(b, {"type": "ft8_tx_stop"}, ws, "operator"); n = len(sent(b)); await at(base + 118)
+    ok("STOP TX: that station is not answered by itself, another one is", sent(b)[n:] == ["DL1B SQ3MZM -10"], sent(b)[n:])
+    b._qso_engine.abort_qso(); await click(b, "SP1A", "SQ3MZM SP1A -10", T0 + base + 104.2); ok("clicked, it is worked again", b._qso_engine.partner_call == "SP1A" and not b._auto_skip); t.cancel()
+    base = soon(); b = app(); attach(b, Rx([(base + 44.2, dec("SQ3MZM SP1A JO90")), (base + 44.3, stats(1))])); t = asyncio.create_task(b._ft8_rx_loop())
+    await at(base + 1); await press(b, "CQ", "JO72"); await at(base + 5); await W._ws_msg(b, {"type": "ft8_tx_stop"}, ws, "operator"); await at(base + 60); t.cancel()
+    ok("CQ stopped, then somebody calls: answered", sent(b)[1:] == ["SP1A SQ3MZM -10"], sent(b))
+
+async def quiet():
+    base = soon(); b = app(); b._call_last_heard["SP1A"] = T0 + base + 14; attach(b, Rx([(base + 15 * k + 14.3, stats(0)) for k in range(1, 16)]))
+    t = asyncio.create_task(b._ft8_rx_loop()); await at(base + 14.6); await press(b, "SP1A", "JO72"); await at(base + 239); t.cancel()
+    ok("nothing decoded at all: repeated every 30 s, then given up", len(sent(b)) == 5 and [round(x - on(b)[0]) for x in on(b)] == [0, 30, 60, 90, 120] and b._qso_engine.state == "IDLE", (on(b), b._qso_engine.state))
+
+async def odd_calls():
+    webapp.qso_db.worked_before = lambda u, c: {"worked": False}
+    base = soon(); b = app(); real_log(b); attach(b, Rx([(base + 14.2, dec("SQ3MZM <...> -12")), (base + 14.3, stats(1)), (base + 44.2, dict(dec("<SQ3MZM> PJ4/K1ABC x"), message="<SQ3MZM> PJ4/K1ABC", report_or_grid="")), (base + 44.3, stats(1)), (base + 74.2, dec("SQ3MZM <PJ4/K1ABC> R-07")), (base + 74.3, stats(1))]))
+    t = asyncio.create_task(b._ft8_rx_loop()); await at(base + 100); t.cancel()
+    ok("an unknown '<...>' is not called, PJ4/K1ABC is worked", sent(b) == ["PJ4/K1ABC SQ3MZM -10", "PJ4/K1ABC SQ3MZM RR73"], sent(b))
+
+async def markers():
+    b = app(); b._ft8_tx_frozen = False; follow = types.MethodType(W._process_tx_freeze_rx_follow, b); b._qso_engine.start_qso("SP1A")
+    await follow(dict(dec("SQ3MZM DL1B JO31"), deltaFreq=2200)); a = (b._ft8_tx_freq_hz, b._ft8_rx_freq_hz); await follow(dict(dec("SQ3MZM SP1A -10"), deltaFreq=1700))
+    ok("during a contact another caller does not move the markers, the partner does", a == (1500, 1500) and b._ft8_tx_freq_hz == b._ft8_rx_freq_hz == 1700, (a, b._ft8_tx_freq_hz))
+
+async def fake_split():
+    for refuse in (False, True):
+        base = soon(); b = app(); b._fake_split_enabled = True; b._ft8_tx_freq_hz = 2600; b.rig.sim = False; moves = []; b._compute_fake_split = W._compute_fake_split
+        async def sf(hz):
+            moves.append((round(time.time() - T0 - base, 1), hz)); b.rig.freq = hz if not refuse else b.rig.freq; return not refuse
+        b.rig.set_freq = sf
+        for m in ("_fake_split_plan", "_apply_fake_split_before_tx", "_restore_fake_split_after_tx"): setattr(b, m, types.MethodType(getattr(W, m), b))
+        await at(base + 17); await press(b, "CQ", "JO72"); await at(base + 45); b._stop_cq_calling(); pcm = b"".join(b.audio.fed)
+        if refuse: ok("Fake Split refused by the radio: nothing is sent, said once", not on(b) and b.rig.freq == 14074000 and len([m for m in b.hub.m if m["type"] == "toast"]) == 1 and not b._cq_calling, (on(b), moves)); continue
+        want = ft8_encoder.generate_tx_pcm48k("CQ", "SQ3MZM", "JO72", False, base_freq_hz=1600)[0]
+        ok("Fake Split: the VFO moves just before PTT and comes back after it", len(moves) == 2 and 29.7 <= moves[0][0] <= 30 and moves[0][1] == 14075000 and moves[1][1] == 14074000 and on(b) == [base + 30], (moves, on(b)))
+        ok("and the audio belongs to the moved VFO", pcm[-90000:] == want[-90000:] and b._ft8_tx_freq_hz == 2600)
+
+async def cq_loop():
+    b = app(); b._is_band_allowed = lambda *a: False; await press(b, "CQ", "JO72"); await asyncio.sleep(10); n = len([m for m in b.hub.m if m["type"] == "toast"])
+    ok("CQ where it is not allowed: said once, and it ends", n == 1 and not b._cq_calling and b._cq_task is None, n)
+    base = soon(); b = app(); await at(base + 1); await press(b, "CQ", "JO72"); await at(base + 5); await W._ws_msg(b, {"type": "ft8_tx_stop"}, ws, "operator"); await at(base + 7); await press(b, "CQ", "JO72"); await at(base + 100)
+    ok("CQ stopped and started again in the same window: it calls", len(sent(b)) >= 3 and b._cq_calling, (sent(b), on(b))); b._stop_cq_calling()
+    base = soon(); b = app(); await at(base + 1); await press(b, "CQ", "JO72"); await at(base + 32); await click(b, "SP1A", "CQ SP1A JO90", T0 + base + 29); await at(base + 100)
+    ok("a station clicked during CQ: the loop leaves nothing behind", b._cq_task is None and not b._cq_calling and "SP1A SQ3MZM JO72" in sent(b), sent(b))
+
+async def hand_report():
+    base = soon(); b = app(); rows = real_log(b); b._call_last_heard["SP1A"] = T0 + base + 14; attach(b, Rx([(base + 44.2, dec("SQ3MZM SP1A RR73", snr=-3)), (base + 44.3, stats(1))])); t = asyncio.create_task(b._ft8_rx_loop())
+    b._qso_engine.start_qso("SP1A"); await at(base + 14.6); await press(b, "SP1A", "-15", True); await at(base + 70); t.cancel(); ok("report chosen by hand is the one logged", [r["rst_sent"] for r in rows] == ["-15"], rows)
+    base = soon(); b = app(); b._call_last_heard["KH7Z"] = T0 + base + 14; await at(base + 14.2); await press(b, "KH7Z", "R-13", isHound=True, audioFreq=400); await at(base + 30); await press(b, "KH7Z", "R-13", isHound=True, audioFreq=700)
+    await at(base + 44); n = len(sent(b)); await W._ws_msg(b, {"type": "ft8_tx_stop", "hound": True}, ws, "operator"); await at(base + 100); ok("Hound finished: its waiting message is dropped", n == 1 and len(sent(b)) == 1, sent(b))
+
 def attach(b, rx): b.rust_audio = rx; b._ft8_rx_enabled = True
 
-for c in (periods, switch, late, never_over_partner, newest, replies, after_log, callers, stopped):
+for c in (periods, switch, late, never_over_partner, newest, replies, after_log, closing, callers, stopped, clicked_end, other_band, given_up, quiet, odd_calls, markers, fake_split, cq_loop, hand_report):
     try: run(c())
     except Exception as e:
         import traceback; ok(c.__name__, False, "".join(traceback.format_exc()[-900:]))

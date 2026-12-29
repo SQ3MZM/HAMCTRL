@@ -181,7 +181,7 @@ async function refreshKnownCalls() {
     const hdr = token ? {'Authorization': `Bearer ${token}`} : {};
     const [k, w] = await Promise.all([
       fetch('/api/deepcw/known_calls', {headers: hdr}).then(r => r.json()).catch(() => ({})),
-      fetch('/api/qsolog/calls',       {headers: hdr}).then(r => r.json()).catch(() => ({})),
+      fetch('/api/qsolog/calls?mine=1',       {headers: hdr}).then(r => r.json()).catch(() => ({})),
     ]);
     if (k.calls) _knownCalls  = new Set(k.calls.map(c => c.toUpperCase()));
     // w.calls is a list of {call, mode, band} (see qso_db.py::worked_calls)

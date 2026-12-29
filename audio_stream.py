@@ -87,6 +87,7 @@ class AudioStream:
         self._rx_frames = OPUS_FRAMES
         self.tx_active  = False
         self._tx_stream = None; self._tx_thread = None
+        self._tx_closer = None
         # Queue of PCM for the TX playback thread.
         # FT8 = 12.64s = 632 chunks of 20ms. FT4 = 4.48s = 224 chunks.
         # SSB/CW over WebRTC = continuous stream (small chunks).
@@ -409,6 +410,8 @@ class AudioStream:
 
     def start_tx(self, device=None):
         if not _PA: return False
+        if self._tx_closer:
+            self._tx_closer.join(1.0)          # the same card, closed first
         with self._pa_lock:
             return self._open_tx(device)
 
@@ -424,17 +427,23 @@ class AudioStream:
             self._tx_stream = pa.open(**kw)
             self.tx_active = True; self.tx_frames = 0; self.tx_frames_received = 0
             self._tx_rec = bytearray()
+            # A new queue per session: the playback thread of the previous one
+            # needs up to 0.1 s to notice its end and must not take this audio.
+            self._webrtc_pcm_queue = queue.Queue(maxsize=800)
             self._agc_gain = 1.0  # fresh AGC state each TX session, not carried over from the last one
             self._tx_thread = threading.Thread(target=self._tx_loop, daemon=True, name="audio-tx")
             self._tx_thread.start()
-            self._webrtc_thread = threading.Thread(target=self._webrtc_playback_loop, daemon=True, name="audio-tx-webrtc")
+            self._webrtc_thread = threading.Thread(target=self._webrtc_playback_loop, daemon=True,
+                                                   args=(self._webrtc_pcm_queue, self._tx_stream), name="audio-tx-webrtc")
             self._webrtc_thread.start()
             print(f"[audio] TX START | '{device or 'default'}'")
             return True
         except Exception as e:
             print(f"[audio] TX error: {e}"); self.tx_active = False; return False
 
-    def stop_tx(self):
+    def stop_tx(self, wait=True):
+        """wait=False: the card is closed in a thread. Closing takes about
+        0.15 s, which would hold up PTT and the RX audio of everybody."""
         self.tx_active = False
         self._webm_buf = b""
         # Keep the just-finished voice transmission for playback (a very
@@ -445,10 +454,16 @@ class AudioStream:
         while True:
             try: self._webrtc_pcm_queue.get_nowait()
             except queue.Empty: break
-        if self._tx_stream:
-            try: self._tx_stream.stop_stream(); self._tx_stream.close()
-            except: pass
-            self._tx_stream = None
+        stream, self._tx_stream = self._tx_stream, None
+        def close():
+            with self._pa_lock:
+                try: stream.stop_stream(); stream.close()
+                except Exception: pass
+        if stream and wait:
+            close()
+        elif stream:
+            self._tx_closer = threading.Thread(target=close, daemon=True, name="audio-tx-close")
+            self._tx_closer.start()
         print("[audio] TX STOP")
 
     def feed_tx_pcm(self, pcm: bytes):
@@ -535,12 +550,14 @@ class AudioStream:
         # gain rather than chasing it, so pauses don't get boosted to max.
         return self._soft_limit(arr * self._agc_gain)
 
-    def _webrtc_playback_loop(self):
+    def _webrtc_playback_loop(self, q=None, stream=None):
         """Thread that plays PCM from the WebRTC queue out to the sound card."""
         print("[audio] WebRTC playback thread start")
-        while self.tx_active:
+        q = q or self._webrtc_pcm_queue
+        stream = stream or self._tx_stream
+        while self.tx_active and self._webrtc_pcm_queue is q:
             try:
-                pcm = self._webrtc_pcm_queue.get(timeout=0.1)
+                pcm = q.get(timeout=0.1)
             except queue.Empty:
                 continue
             # When the queue has grown (card plays back slower than WebRTC
@@ -552,15 +569,15 @@ class AudioStream:
             # queued at once, dropping would DESTROY the transmission
             # (only 160ms out of 4.94s would remain).
             _drop = 0
-            while not self.bulk_tx and self._webrtc_pcm_queue.qsize() > 8:
+            while not self.bulk_tx and q.qsize() > 8:
                 try:
-                    pcm = self._webrtc_pcm_queue.get_nowait()
+                    pcm = q.get_nowait()
                     _drop += 1
                 except queue.Empty:
                     break
             if _drop and self.tx_frames % 200 == 0:
                 print(f"[audio] TX dropped {_drop} backlog frames (anti-lag)")
-            if not self._tx_stream:
+            if not self._tx_stream or self._webrtc_pcm_queue is not q:
                 continue
             try:
                 # bulk_tx=True -> this is PCM from the FT8/FT4 encoder
@@ -600,7 +617,7 @@ class AudioStream:
                         arr = np.frombuffer(pcm, dtype=np.int16).astype(np.float32)
                         arr = np.clip(arr * vol_scale, -32768, 32767).astype(np.int16)
                         pcm = arr.tobytes()
-                self._tx_stream.write(pcm, exception_on_underflow=False)
+                stream.write(pcm, exception_on_underflow=False)
                 self.tx_frames += 1
                 if not self.bulk_tx and len(self._tx_rec) < self._TX_REC_MAX:
                     self._tx_rec += pcm
@@ -740,7 +757,7 @@ class AudioStream:
 
     def _tx_loop(self):
         print("[audio] TX thread ready (collecting WebM, plays back after PTT OFF)")
-        while self.tx_active:
+        while self.tx_active and self._tx_thread is threading.current_thread():
             time.sleep(0.05)
         print(f"[audio] TX thread ended — {self.tx_frames} frames")
 

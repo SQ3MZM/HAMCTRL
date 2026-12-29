@@ -91,6 +91,10 @@ _PORTABLE_DISTRICT_RE = re.compile(r'^\d$')
 _CALLSIGN_RE = re.compile(r'^[A-Z0-9]{3,8}$')
 
 
+# Any callsign, also a long or compound one ("PJ4/K1ABC"); not "..."
+_ANY_CALL_RE = re.compile(r'^(?=.*\d)(?=.*[A-Z])[A-Z0-9/]{3,11}$')
+
+
 def is_valid_callsign(s: str) -> bool:
     """Whether a string looks like an amateur callsign (without suffix/prefix)."""
     if not s or not _CALLSIGN_RE.fullmatch(s):
@@ -321,6 +325,16 @@ def parse_message(message: str):
                     'de_base': de_base, 'de_suffix': de_suffix,
                     'de_prefix': de_prefix, 'to_base': None}
         return None
+
+    # "<OUR CALL> PJ4/K1ABC": a call from a non-standard callsign, which leaves
+    # no room for a locator - the same as Tx1.
+    if len(parts) == 2 and all(_ANY_CALL_RE.match(p) for p in parts):
+        de_base, de_suffix, de_prefix = strip_suffix(parts[1])
+        return {'call_to': parts[0], 'call_de': parts[1], 'extra': None, 'bare': True,
+                'is_cq': False, 'is_rrr': False, 'is_73': False, 'is_rr73': False,
+                'report': None, 'cq_modifier': None,
+                'de_base': de_base, 'de_suffix': de_suffix, 'de_prefix': de_prefix,
+                'to_base': base_call(parts[0]), 'r_grid': False}
 
     if len(parts) < 3:
         # "<TO> <DE> 73" is 3 words minimum; anything shorter doesn't match
@@ -600,6 +614,8 @@ class QsoEngine:
             # de_base == partner_base) — never a fresh opener.
             if parsed['is_73'] or parsed['is_rr73'] or parsed['is_rrr']:
                 return None
+            if not _ANY_CALL_RE.match(call_de or ''):
+                return None     # "<...>": a callsign nobody can answer
             if self.state == ST_IDLE:
                 # We're free — this caller becomes our next QSO immediately.
                 return {'action': 'new_caller', 'call_de': call_de}
@@ -745,12 +761,12 @@ class QsoEngine:
         # CQ for someone else. The report is already frozen
         # (partner_report_sent), so webapp will supply the same value —
         # consistently.
-        if parsed['extra'] and self.state in (ST_CALLING, ST_REPORT_SENT):
+        if (parsed['extra'] or parsed.get('bare')) and self.state in (ST_CALLING, ST_REPORT_SENT):
             # Validate the grid square format (e.g. KO02, JO80aa) — extra
             # may in theory contain arbitrary text (the parser doesn't
             # enforce a grid format), so we don't store obvious garbage in
             # partner_grid (used later to pre-fill the QSO logging form).
-            if re.fullmatch(r'[A-R]{2}\d{2}([A-X]{2})?', parsed['extra']):
+            if re.fullmatch(r'[A-R]{2}\d{2}([A-X]{2})?', parsed['extra'] or ''):
                 self.partner_grid = parsed['extra']
             # FIX (2026-09-03, same stall as the raw-report branch above):
             # if we're ALREADY in REPORT_SENT, this is the partner

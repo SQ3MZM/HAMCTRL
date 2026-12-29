@@ -208,10 +208,10 @@ async def amain():
                     await app.hub.broadcast({"type": "rotator_update", "rotator": r.state()})
                 elif tick % 4 == 0:
                     # While stationary: poll the hardware for position (STATUS) every 2s, then broadcast
-                    if not r.sim:
-                        pos = await asyncio.to_thread(r._read_pos, 1.5)
-                        if pos is not None:
-                            r.az = pos
+                    try:
+                        await asyncio.to_thread(r.poll)
+                    except Exception as e:
+                        print(f"[rotator] {r.name} poll error: {e}", flush=True)
                     await app.hub.broadcast({"type": "rotator_update", "rotator": r.state()})
 
     # Radio polling (only when real hardware is connected — skipped in sim)
@@ -380,14 +380,17 @@ async def amain():
     if _tunnel_cfg_path.exists():
         try:
             _tcfg = _json.loads(_tunnel_cfg_path.read_text())
-            _cp = _pl.Path(_tcfg.get("certPath", ""))
-            _kp = _pl.Path(_tcfg.get("keyPath", ""))
-            if _cp.exists() and _kp.exists():
+            _cp = _pl.Path(_tcfg.get("certPath") or "")
+            _kp = _pl.Path(_tcfg.get("keyPath") or "")
+            # is_file: an empty path means the current directory, which exists
+            if _cp.is_file() and _kp.is_file():
+                # A damaged pair must not take HTTPS down - cert.pem below then
+                _ssl.SSLContext(_ssl.PROTOCOL_TLS_SERVER).load_cert_chain(str(_cp), str(_kp))
                 _letsencrypt_cert = _cp
                 _letsencrypt_key  = _kp
                 print(f"[ssl] Let's Encrypt cert found: {_cp}")
         except Exception as _e:
-            print(f"[ssl] Error reading tunnel_config.json: {_e}")
+            print(f"[ssl] Certificate from tunnel_config.json not used: {_e}")
 
     # cert.pem/key.pem are saved to DATA (the writable directory - next to
     # the EXE or APPDATA when installed in Program Files). Without this,

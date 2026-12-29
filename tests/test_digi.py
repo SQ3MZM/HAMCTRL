@@ -123,6 +123,14 @@ async def main():
     a = app(); await a.d.send("ws", "u1", "E"); ok("somebody else can't add text", bool(await a.d.send("ws2", "u2", "X")))
     ok("the operator can", await a.d.send("ws", "u1", "T") == ""); a.d.halt(); await a.d.tx_task
 
+    async def second(d):
+        a = app(); await a.d.send("ws", "u1", "E")
+        while a.d._queue: await asyncio.sleep(0.005)
+        await asyncio.sleep(d); w = await a.d.send("ws", "u1", "NEXT"); await a.d.tx_task
+        return w == "" and "NEXT" in a.hub.text(True) and not a.d.tx_on and not a.rig.ptt
+    res = await asyncio.gather(*(second(d / 20) for d in range(11)))
+    ok("text sent while the previous one is ending is never lost", all(res), res)
+
     # ── tones ───────────────────────────────────────────────────────
     a = app(); ok("USB: mark is the upper tone", a.d.tones() == (1585, 1415))
     a.rig.mode = "LSB-D"; ok("LSB: mark is the lower tone", a.d.tones() == (1415, 1585))
@@ -155,6 +163,7 @@ async def main():
     import webapp
     from unittest.mock import AsyncMock, MagicMock
     b = app(); W = webapp.App; ws = MagicMock(send_json=AsyncMock(), send_str=AsyncMock())
+    b._hz = W._hz; b._rig_set = types.MethodType(W._rig_set, b)
     b._digi = types.SimpleNamespace(tx_on=False, data_ok=lambda: True, set=lambda m: b.done.append("set"), send_state=AsyncMock(), halt=lambda: b.done.append("halt"),
                                     send=AsyncMock(side_effect=lambda *x: b.done.append("send") or ""))
     b.online_users = {ws: {"user_id": "u2"}}; b._has_perm = lambda *x: True; b._is_band_allowed = lambda: True

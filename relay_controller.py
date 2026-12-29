@@ -41,7 +41,8 @@ class RelayController:
     async def connect(self) -> bool:
         """Opens the serial port. Returns True on success."""
         try:
-            self._serial = serial.Serial(
+            self._serial = await asyncio.to_thread(
+                serial.Serial,
                 port=self.port,
                 baudrate=self.baudrate,
                 timeout=1.0,
@@ -64,9 +65,12 @@ class RelayController:
         return self._connected and self._serial is not None and self._serial.is_open
 
     async def disconnect(self):
-        # Stop all active pulse tasks
-        for task in list(self._pulse_tasks.values()):
+        # End the pulses; each one still switches its relay off, so wait for
+        # that before the port is closed.
+        tasks = [t for t in self._pulse_tasks.values() if not t.done()]
+        for task in tasks:
             task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
         self._pulse_tasks.clear()
         if self._serial:
             try:
@@ -75,10 +79,11 @@ class RelayController:
                 pass
         self._connected = False
 
-    async def _send_command(self, cmd: str) -> str:
-        """Sends a command and reads the reply. Returns the reply or an empty string."""
+    async def _send_command(self, cmd: str) -> str | None:
+        """Sends a command and reads the reply ("" = none came).
+        None = the command could not be sent."""
         if not self.is_connected():
-            return ""
+            return None
         async with self._lock:
             try:
                 # Send the command (the Arduino expects CR/LF)
@@ -93,13 +98,14 @@ class RelayController:
             except Exception as e:
                 print(f"[relay] Error sending '{cmd}': {e}")
                 self._connected = False
-                return ""
+                return None
 
     async def set_on(self, relay_num: int) -> bool:
         """Turn a relay on (SKn)."""
         if not 0 <= relay_num < RELAY_COUNT:
             return False
-        await self._send_command(f"SK{relay_num}")
+        if await self._send_command(f"SK{relay_num}") is None:
+            return False
         self._states[relay_num] = True
         return True
 
@@ -107,7 +113,8 @@ class RelayController:
         """Turn a relay off (RKn)."""
         if not 0 <= relay_num < RELAY_COUNT:
             return False
-        await self._send_command(f"RK{relay_num}")
+        if await self._send_command(f"RK{relay_num}") is None:
+            return False
         self._states[relay_num] = False
         return True
 
@@ -145,8 +152,8 @@ class RelayController:
         self._pulse_tasks[relay_num] = task
         return True
 
-    async def read_all_states(self) -> list[bool]:
-        """Read the state of all relays from the Arduino (RPK)."""
+    async def read_all_states(self) -> bool:
+        """Read the state of all relays from the Arduino (RPK). True if it answered."""
         resp = await self._send_command("RPK")
         # The Arduino returns a binary string, e.g. "10110000" (bit 0 = REL0)
         # The format may include extra characters: "String: RPK\r\n10110000"
@@ -158,8 +165,8 @@ class RelayController:
                     bits = line[-8:]
                     # LSB first in the SDR220: bit 0 = REL0
                     self._states = [bits[7 - i] == "1" for i in range(RELAY_COUNT)]
-                    break
-        return list(self._states)
+                    return True
+        return False
 
     def get_states(self) -> list[bool]:
         """Return the current cached states (without querying the Arduino)."""

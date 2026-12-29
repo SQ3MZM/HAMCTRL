@@ -39,6 +39,17 @@ for _stream in (sys.stdout, sys.stderr):
         pass
 
 
+def _in_session0():
+    """True for a service or a scheduled task running as SYSTEM: nobody sees
+    its window. isatty() can't tell, such a process gets a hidden console."""
+    try:
+        import ctypes
+        sid = ctypes.c_ulong(1)
+        return bool(ctypes.windll.kernel32.ProcessIdToSessionId(os.getpid(), ctypes.byref(sid))) and sid.value == 0
+    except Exception:
+        return False
+
+
 def _pause_if_interactive():
     """input("Press Enter to close...") but only when there's actually a
     console attached to read it from. FIX: the "--gen-cert" scheduled task
@@ -52,7 +63,7 @@ def _pause_if_interactive():
     permanently-running HAM-RADIO-CTRL.exe process in Task Manager. Skipping the pause when stdin isn't a real interactive
     terminal fixes that without touching the scheduled task itself."""
     try:
-        if sys.stdin is not None and sys.stdin.isatty():
+        if sys.stdin is not None and sys.stdin.isatty() and not _in_session0():
             input("\nPress Enter to close...")
     except Exception:
         pass
@@ -138,70 +149,103 @@ def _open_browser_when_ready(https_port: int, http_port: int):
 
 def _reset_admin():
     """
-    Emergency reset of the admin password to the default (Admin1234!). Uses
-    paths from config (so it hits the right users.json - next to the EXE
-    or in APPDATA). After the reset, log in with Admin1234! and the wizard
-    will force a password change again.
+    Emergency password reset of ONE administrator account: a new random
+    password is shown on the screen. The account named "admin" is taken, or
+    the first active administrator. The accounts file is not touched if it
+    can't be read.
 
     Invocation: HAM-RADIO-CTRL.exe --reset-admin
     """
     import json
-    import hashlib
+    import secrets
+    import shutil
     try:
-        from config import USR_F, ADMIN_PW
+        from config import USR_F, PORT
+        from auth import hash_pw_secure
     except Exception as e:
         print(f"[reset] Could not load config: {e}", flush=True)
         return 1
-
-    def hash_pw(pw):
-        return hashlib.sha256(pw.encode()).hexdigest()
 
     print("=" * 56, flush=True)
     print("  ADMIN PASSWORD RESET", flush=True)
     print("=" * 56, flush=True)
     print(f"Users file: {USR_F}", flush=True)
 
+    # A running server keeps the accounts in memory and would write them back.
+    if _wait_for_port("127.0.0.1", PORT, timeout=1.0):
+        print("\n[reset] The program is running. Close it, then start this reset again.", flush=True)
+        return 1
+
+    users = []
+    if USR_F.exists():
+        try:
+            users = json.loads(USR_F.read_text(encoding="utf-8-sig"))
+            if not isinstance(users, list) or not all(isinstance(u, dict) for u in users):
+                raise ValueError("not a list of accounts")
+        except Exception as e:
+            print(f"\n[reset] users.json can't be read ({e}). NOTHING WAS CHANGED.", flush=True)
+            print(f"        An earlier version: {USR_F.name}.bak or the zip files in the backups folder.", flush=True)
+            return 1
+
+    pw = "-".join("".join(secrets.choice("abcdefghjkmnpqrstuvwxyz23456789") for _ in range(4)) for _ in range(3))
+    admins = [u for u in users if u.get("role") == "admin"]
+    u = (next((x for x in admins if str(x.get("username", "")).lower() == "admin"), None)
+         or next((x for x in admins if x.get("active", True)), None)
+         or (admins[0] if admins else None))
+    if u is None:
+        name = "admin"
+        while any(str(x.get("username", "")).lower() == name for x in users):
+            name += "1"
+        u = {"id": str(int(time.time() * 1000)), "username": name, "role": "admin"}
+        users.append(u)
+        print("[reset] No administrator account - creating one", flush=True)
+    u["password"] = hash_pw_secure(pw)
+    u["active"] = True
+    u["pw_changed"] = True
+    u["pw_ver"] = int(u.get("pw_ver", 0)) + 1  # invalidate old tokens
+
     try:
         if USR_F.exists():
-            users = json.loads(USR_F.read_text(encoding="utf-8"))
-        else:
-            users = []
-    except Exception as e:
-        print(f"[reset] Error reading users.json: {e}", flush=True)
-        users = []
-
-    # Find the admin, reset the password + flags
-    found = False
-    for u in users:
-        if u.get("role") == "admin" or u.get("username") == "admin":
-            u["password"] = hash_pw(ADMIN_PW)
-            u["active"] = True
-            u["pw_changed"] = False           # the wizard will force a change again
-            u["pw_ver"] = int(u.get("pw_ver", 0)) + 1  # invalidate old tokens
-            found = True
-            print(f"[reset] Reset admin '{u.get('username')}'", flush=True)
-
-    if not found:
-        # No admin - create a new one
-        users.append({"id": "1", "username": "admin",
-                      "password": hash_pw(ADMIN_PW), "role": "admin",
-                      "active": True, "pw_changed": False, "pw_ver": 1})
-        print("[reset] Created a new admin account", flush=True)
-
-    try:
-        USR_F.write_text(json.dumps(users, indent=2, ensure_ascii=False),
-                         encoding="utf-8")
-        print(f"\n[reset] DONE. Log in:", flush=True)
-        print(f"        username: admin", flush=True)
-        print(f"        password: {ADMIN_PW}", flush=True)
-        print(f"\n        The wizard will ask for a new password at login.", flush=True)
+            shutil.copy2(USR_F, str(USR_F) + ".bak")
+        tmp = USR_F.with_name(USR_F.name + ".tmp")
+        tmp.write_text(json.dumps(users, indent=2, ensure_ascii=False), encoding="utf-8")
+        os.replace(tmp, USR_F)
     except Exception as e:
         print(f"[reset] WRITE ERROR: {e}", flush=True)
         return 1
+    print("\n[reset] DONE. Log in:", flush=True)
+    print(f"        username: {u['username']}", flush=True)
+    print(f"        password: {pw}", flush=True)
+    print("\n        Write it down now, then set your own password in the profile.", flush=True)
+    if u.get("twofa"):
+        print("        Two-step login stays on for this account.", flush=True)
     return 0
 
 
-def _gen_cert():
+class _Tee:
+    """Console output that also goes to a log file, without the given secrets."""
+    def __init__(self, out, log, secrets):
+        self.out, self.log, self.secrets = out, log, secrets
+
+    def write(self, s):
+        try:
+            self.out.write(s)
+        except Exception:
+            pass
+        for x in self.secrets:
+            s = s.replace(x, "***")
+        self.log.write(s)
+        return len(s)
+
+    def flush(self):
+        try:
+            self.out.flush()
+        except Exception:
+            pass
+        self.log.flush()
+
+
+def _gen_cert(data=None):
     """
     Generate/renew a Let's Encrypt certificate - STANDALONE mode (as admin).
     Kept separate from the normal server startup: win-acme requires admin
@@ -261,6 +305,28 @@ def _gen_cert():
     print("Administrator mode OK — generating the certificate.", flush=True)
     print("", flush=True)
 
+    # Every attempt is kept in cert_renewal.log: the scheduled task has no
+    # window, its only other trace is the result code in Task Scheduler.
+    import time
+    from tunnel_manager import load_cfg
+    log = None
+    out = sys.stdout
+    try:
+        if data is None:
+            from config import DATA as data
+        path = os.path.join(str(data), "cert_renewal.log")
+        if os.path.exists(path) and os.path.getsize(path) > 200_000:
+            with open(path, "rb") as _f:
+                _f.seek(-100_000, 2)
+                _tail = _f.read()
+            with open(path, "wb") as _f:
+                _f.write(_tail)
+        log = open(path, "a", encoding="utf-8", errors="replace")
+        sys.stdout = _Tee(out, log, [x for x in (load_cfg().get("duckToken", ""),) if x])
+        print(f"=== {time.strftime('%Y-%m-%d %H:%M:%S')}", flush=True)
+    except Exception as e:
+        print(f"[gen-cert] no log file: {e}", flush=True)
+
     class _DummyHub:
         """Minimal hub - gen_cert_task only broadcasts status."""
         async def broadcast(self, msg):
@@ -272,13 +338,20 @@ def _gen_cert():
         try:
             from tunnel_manager import TunnelManager
             tm = TunnelManager(_DummyHub())
-            await tm.gen_cert_task()
+            if await tm.gen_cert_task() is False:
+                return 1
         except Exception as e:
             print(f"[gen-cert] ERROR: {e}", flush=True)
             return 1
         return 0
 
-    code = asyncio.run(_run())
+    try:
+        code = asyncio.run(_run())
+        print(f"[gen-cert] result: {code}", flush=True)
+    finally:
+        sys.stdout = out
+        if log:
+            log.close()
     print("", flush=True)
     if code == 0:
         print("DONE. Now start the server NORMALLY (without admin) -", flush=True)

@@ -97,14 +97,14 @@ def _cache_static_file(fpath, mime: str) -> tuple:
 # nearly every commit, this one only on an actual release. Keep this in sync
 # with VERSION (repo root) and #define AppVersion in HAMCTRL-installer.iss -
 # all three are bumped together at release time, not per-commit.
-SERVER_VERSION = "2.0.21"
+SERVER_VERSION = "2.0.22"
 
 # Internal per-commit diagnostic marker (see the comment above). Defined
 # once here and printed both at server startup (server.py::amain, so it's
 # visible without needing to transmit anything first) and at first FT8/FT4
 # TX encode below - the two used to be out of sync (only the TX-time print
 # existed despite the comment above claiming "printed at startup").
-BUILD_MARKER = "BUILD-2026-12-28-V2.0.21-6"
+BUILD_MARKER = "BUILD-2026-12-29-V2.0.22-REVIEW-3"
 
 # ── Update check ──────────────────────────────────────────────────────────────
 # HAMCTRL checks GitHub Releases for a newer version and shows the admin a
@@ -617,7 +617,7 @@ class App:
         # collection window (see _decide_best_caller / qso_engine.pick_best_caller).
         self._cq_candidates: dict = {}
         self._cq_decision_task = None
-        self._last_auto_tx_key = None
+        self._final_tx_seq = None   # number of the message closing a contact (RR73/73), until it has been sent
         self._last_auto_tx_action = None  # dict of the last sent auto-QSO message, for retransmission
         self._pre_pcm_cache = None  # (call_to, call_de, report, pcm_bytes, duration)  # auto-TX dedup: (call_to, report_or_grid)
         self._tx_watchdog_task = None  # asyncio Task for auto-off PTT
@@ -627,6 +627,10 @@ class App:
         self._tune_ws = None           # connection that started TUNE
         self._tune_ws_gone = None
         self._ptt_owner = None         # who keyed voice PTT - see _tx_guard_tick
+        self._mic_ws = None            # page whose microphone is connected - see _mic_mine
+        self._cw_uid, self._cw_until = None, 0.0   # who is sending CW and until when
+        self._cw_done_task = None                  # announces the end of the text being sent
+        self._cw_tx_busy = False
         self._ptt_off_tries, self._ptt_off_next, self._ptt_alarm_t = 0, 0, 0
         self._ptt_alarms = 0
 
@@ -696,6 +700,7 @@ class App:
 
         # ── Relay controller (Arduino SP5IOU SDR220 emulator) ─────────────────
         self.relay: RelayController | None = None
+        self._relay_lock = asyncio.Lock()
         if _RELAY_OK:
             rcfg = self.cfg.get("relay", {})
             if rcfg.get("enabled") and rcfg.get("port"):
@@ -781,6 +786,8 @@ class App:
         self._autoqso_tx_seq = 0
         self._ft8_on_air = None          # (call_to, report, r_flag) being transmitted now
         self._call_last_heard = {}       # call -> when its last transmission was decoded
+        self._auto_band = None           # (band,) the CQ / automatic contact was started on
+        self._auto_skip = set()          # stations given up by hand (STOP TX): answered only when chosen again
         self._ft8_early_open = False     # early decodes came, the full window not yet
         self._ft8_decode_mode = "FT8"  # "FT8" or "FT4" — which encoder/timing to use
 
@@ -796,6 +803,7 @@ class App:
         # RX listening isn't exclusive, so this is a dict, not a single
         # shared instance.
         self._webrtc_rx_senders = {}
+        self._rtc_jobs = {}     # ws -> its audio negotiation steps still running (_aside)
         self.wsjtx    = WsjtxUdpServer(self.hub.broadcast)
         self.tunnel   = TunnelManager(self.hub)
         self._caps_cache = {}
@@ -917,7 +925,7 @@ class App:
                       f"-> {dx_cfg['host']}:{dx_cfg.get('port', 7300)}", flush=True)
                 await self.dxcluster.connect_user(
                     uid, dx_cfg["host"], int(dx_cfg.get("port", 7300)),
-                    dx_cfg["login"], decrypt_secret(dx_cfg.get("password", "")))
+                    dx_cfg["login"], decrypt_secret(dx_cfg.get("password", "")), auto=True)
             except Exception as e:
                 print(f"[dxcluster] startup auto-connect failed for "
                       f"{u.get('username')!r}: {e}", flush=True)
@@ -1099,16 +1107,18 @@ class App:
             await asyncio.sleep(0.02)
 
     async def _update_check_loop(self):
-        """Supervised wrapper: run the update check once at startup, then idle.
-        We must NOT return — the supervisor treats a returning task as a crash
-        and would restart it every few seconds. So do the one-shot check, then
-        sleep forever."""
+        """Supervised wrapper: the update check at startup and then once a day
+        (the server runs for months without a restart)."""
         try:
             await self._do_update_check()
         except Exception:
             pass   # never let the check crash the supervised task
         while True:
-            await asyncio.sleep(3600)
+            await asyncio.sleep(86400)
+            try:
+                await self._run_update_check()
+            except Exception as e:
+                print(f"[update] check error: {e}", flush=True)
 
     async def _do_update_check(self):
         """Startup path: let the server finish coming up before touching the
@@ -1431,6 +1441,16 @@ class App:
             return True
         return self.radio_lock.get("user_id") is None and role != "viewer"
 
+    def _may_unkey(self, uid, role: str) -> bool:
+        """PTT off: also from whoever keyed it, when the TRX has been lost since."""
+        o = self._ptt_owner
+        return bool(o and o["uid"] == uid) or self._can_operate_tx(uid, role)
+
+    def _mic_mine(self, ws, uid) -> bool:
+        """Is the connected microphone this page's (or the TRX holder's) to stop?"""
+        o = self._mic_ws
+        return o is None or o is ws or o not in self.online_users or self._user_has_lock(uid)
+
     def _lock_radio(self, user: dict):
         """Take over the radio for a user."""
         self._audit.add("trx_take", user.get("callsign") or user.get("username") or "")
@@ -1664,6 +1684,7 @@ class App:
         while True:
             await asyncio.sleep(0.5)
             await self._tx_guard_tick()
+            await self._auto_band_tick()
 
     def _ptt_keep(self, uid, ws) -> bool:
         """The page that keyed PTT is still there (also after a reconnect).
@@ -1673,6 +1694,40 @@ class App:
             return False
         o.update(ws=ws, keep=time.monotonic(), gone=None)
         return True
+
+    async def _auto_band_tick(self):
+        """CQ and an automatic contact end when the VFO goes to another band,
+        also when it is turned on the radio itself."""
+        hz = int(getattr(self.rig, "freq", 0) or 0)
+        if (not hz or not self._auto_band or self._fake_split_state
+                or not (self._cq_calling or self._qso_engine.is_active())
+                or self._get_band_for_freq(hz) == self._auto_band[0]):
+            return
+        print(f"[ft8] band changed from {self._auto_band[0]}: automation stopped", flush=True)
+        self._stop_cq_calling()             # also sets _ft8_tx_abort
+        self._autoqso_tx_seq += 1
+        self._qso_engine.abort_qso()
+        self._qso_period_locked = False
+        await self.hub.broadcast({"type": "auto_qso_status", "state": "IDLE", "partner": None})
+        await self.hub.broadcast({"type": "toast", "level": "warn",
+                                  "msg": "Pasmo zmienione — automat FT8/FT4 zatrzymany"})
+
+    async def _auto_start_here(self):
+        """The operator starts something in FT8/FT4: remember the band."""
+        await self._auto_band_tick()        # what was running on another band ends first
+        self._auto_band = (self._get_band_for_freq(int(self.rig.freq or 0)),)
+
+    def _skip_partner(self):
+        """STOP TX / skip: the automation does not go back to this station by itself."""
+        call = None
+        if self._qso_engine.is_active():
+            call = self._qso_engine.partner_call
+        elif self._ft8_on_air:
+            call = self._ft8_on_air[0]
+        elif self._final_tx_seq is not None and self._last_auto_tx_action:
+            call = self._last_auto_tx_action["call_to"]     # the closing message was still waiting
+        if call and call != "CQ":
+            self._auto_skip.add(qso_engine.base_call(call))
 
     async def _tx_guard_tick(self):
         now = time.monotonic()
@@ -1695,6 +1750,20 @@ class App:
             elif now - self._tune_ws_gone > self._PTT_GONE_S:
                 self._tune_stop = True
         await self._ptt_off_retry(now)
+
+    async def _cw_stop(self):
+        """Stop the CW text being sent; its "done" must not come later, during
+        the next text or somebody else's transmission."""
+        self._cw_until = 0.0
+        if self._cw_done_task:
+            self._cw_done_task.cancel()
+            self._cw_done_task = None
+        try:
+            if not self.rig.sim:
+                await self.rig.stop_cw_dtr_rts()
+        finally:
+            await self.hub.broadcast({"type": "ptt", "ptt": False})
+            await self.hub.broadcast({"type": "cw_stopped"})
 
     async def _drop_ptt(self, reason: str):
         """Unkey a transmission whose operator is gone."""
@@ -1750,6 +1819,8 @@ class App:
     async def _stop_unattended_tx(self, uid):
         """Everything this operator left transmitting: CQ loop, auto-QSO,
         FT8 in progress, TUNE, voice keyer, voice PTT."""
+        if self._autoqso_uid == uid:
+            self._auto_skip.clear()
         if self._autoqso_uid == uid and (self._cq_calling or self._qso_engine.is_active()
                                          or self._ft8_tx_lock.locked()):
             print(f"[ft8] operator uid={uid!r} left - stopping CQ/automation", flush=True)
@@ -1763,6 +1834,9 @@ class App:
         self._vk_abort = True
         if self._ptt_owner and self._ptt_owner["uid"] == uid and self.rig.ptt:
             await self._drop_ptt("operator oddał radio")
+        if self._cw_uid == uid and time.time() < self._cw_until:
+            try: await self._cw_stop()
+            except Exception as e: print(f"[cw] stop error: {e}", flush=True)
 
     # ── SWR TX protection (2026-11-14) ─────────────────────────────────
     # A remote operator can't see or hear that an antenna/feeder just failed
@@ -1828,6 +1902,10 @@ class App:
 
     async def _relay_reconnect_task(self):
         """Disconnect and reconnect with the new configuration."""
+        async with self._relay_lock:
+            await self._relay_reconnect()
+
+    async def _relay_reconnect(self):
         if self.relay:
             await self.relay.disconnect()
             self.relay = None
@@ -1917,7 +1995,6 @@ class App:
                 print("[watchdog] checking devices...", flush=True)
 
                 await self._watchdog_check_radio()
-                await self._watchdog_check_rotators()
                 await self._watchdog_check_relay()
 
             except asyncio.CancelledError:
@@ -1972,49 +2049,6 @@ class App:
         except Exception as e:
             print(f"[watchdog] radio check error: {e}", flush=True)
 
-    async def _watchdog_check_rotators(self):
-        """Rotators: check whether they respond to STATUS, reconnect if not."""
-        rotators = getattr(self, "rotators", None)
-        if not rotators:
-            return
-        for rot in rotators:
-            try:
-                if getattr(rot, "sim", False):
-                    # In simulation - try connecting again (the port may have come back)
-                    print(f"[watchdog] rotator {rot.name}: in simulation, "
-                          f"trying to connect", flush=True)
-                    await asyncio.to_thread(rot.connect)
-                    continue
-                if not getattr(rot, "connected", False):
-                    print(f"[watchdog] rotator {rot.name}: disconnected, "
-                          f"trying to connect", flush=True)
-                    await asyncio.to_thread(rot.connect)
-                    continue
-                # Health check: read the position (a real query to the port)
-                pos = None
-                try:
-                    pos = await asyncio.wait_for(
-                        asyncio.to_thread(rot._read_pos, 3.0), timeout=5.0)
-                except Exception:
-                    pos = None
-                if pos is not None:
-                    print(f"[watchdog] rotator {rot.name} OK (az={pos:.0f}°)",
-                          flush=True)
-                else:
-                    print(f"[watchdog] rotator {rot.name} NOT RESPONDING - "
-                          f"reconnecting", flush=True)
-                    try:
-                        await asyncio.to_thread(rot.close)
-                    except Exception:
-                        pass
-                    await asyncio.sleep(1.0)
-                    ok = await asyncio.to_thread(rot.connect)
-                    print(f"[watchdog] rotator {rot.name} reconnect: "
-                          f"{'OK' if ok else 'FAILED (simulation)'}", flush=True)
-            except Exception as e:
-                print(f"[watchdog] rotator {getattr(rot,'name','?')} error: {e}",
-                      flush=True)
-
     async def _watchdog_check_relay(self):
         """Relays: check whether the Arduino responds to RPK, reconnect if not."""
         rcfg = self.cfg.get("relay", {})
@@ -2030,23 +2064,11 @@ class App:
                 print("[watchdog] relay: disconnected, reconnecting", flush=True)
                 await self._relay_reconnect_task()
                 return
-            # Health check: read the states (a real RPK query to the Arduino)
-            ok = False
-            try:
-                states = await asyncio.wait_for(
-                    relay.read_all_states(), timeout=5.0)
-                ok = states is not None
-            except Exception:
-                ok = False
-            if ok:
-                print("[watchdog] relay OK (Arduino responds)", flush=True)
-            else:
-                print("[watchdog] relay NOT RESPONDING - reconnecting", flush=True)
-                await self._relay_reconnect_task()
-                if self.relay and self.relay.is_connected():
-                    print("[watchdog] relay reconnect OK", flush=True)
-                else:
-                    print("[watchdog] relay reconnect FAILED", flush=True)
+            # A missing reply is only logged: reopening the port restarts the
+            # Arduino, which would drop every relay that is on.
+            ok = await relay.read_all_states()
+            print("[watchdog] relay OK (Arduino responds)" if ok else
+                  "[watchdog] relay: no reply to RPK", flush=True)
         except Exception as e:
             print(f"[watchdog] relay check error: {e}", flush=True)
 
@@ -2582,8 +2604,7 @@ class App:
         for rc in self.cfg.get("rotators", []):
             if not rc.get("enabled", True): continue
             rot = Rotator(rc, self.hub.broadcast_sync)
-            rot.connect()
-            self.rotators.append(rot)
+            self.rotators.append(rot)      # connected by rot_poll in server.py
         n = len(self.rotators)
         print(f"[rotator] {n} active" if n else "[rotator] none configured")
 
@@ -3079,6 +3100,11 @@ class App:
         if p == "/api/user/profile" and method == "POST":
             u_obj = self.find_user_by_id(uid)
             if not u_obj: return 404, {"error": "Brak konta"}
+            # The reset link goes to this address: changing it takes the password
+            if ("email" in body and str(body["email"] or "").strip()[:128] != (u_obj.get("email") or "")
+                    and not verify_pw(str(body.get("password") or ""), u_obj.get("password", ""))):
+                return 403, {"error": ("Zle haslo" if body.get("password") else "Podaj haslo, zeby zmienic adres e-mail"),
+                             "need_password": True}
             # Field validation (defense against XSS - this data ends up in
             # HTML in the admin panel, the online-users list, etc.)
             if "callsign" in body:
@@ -3237,6 +3263,9 @@ class App:
         if p == "/api/relay/action" and method == "POST":
             # User clicks a relay button
             if not self.relay or not self.relay.is_connected():
+                # The cable may be back - this click reconnects for the next one
+                if self.cfg.get("relay", {}).get("enabled") and not self._relay_lock.locked():
+                    asyncio.ensure_future(self._relay_reconnect_task())
                 return 503, {"error": "Kontroler przekaznikow niepodlaczony"}
             relay_id = int(body.get("id", -1))
             if not 0 <= relay_id < 8:
@@ -3247,6 +3276,10 @@ class App:
             perm_key = f"relay_{relay_id}"
             if role != "admin" and not u_perms.get(perm_key, False):
                 return 403, {"error": "Brak dostepu do tego przekaznika"}
+            # With the radio free it is allowed: a relay may switch its power on
+            if role != "admin" and self.radio_lock["user_id"] and not self._user_has_lock(uid):
+                holder = self.radio_lock["callsign"] or self.radio_lock["username"] or ""
+                return 403, {"error": f"Przekazniki zablokowane - radio ma {holder}"}
             # Find this relay's configuration
             rcfg = self.cfg.get("relay", {})
             relay_conf = None
@@ -3264,11 +3297,13 @@ class App:
                 # Broadcast the off state after the pulse (simplified - delayed)
                 async def _notify_off():
                     await asyncio.sleep(duration + 0.1)
-                    await self.hub.broadcast({"type": "relay_state", "id": relay_id, "state": False})
+                    await self.hub.broadcast({"type": "relay_state", "id": relay_id,
+                                              "state": bool(self.relay and self.relay.get_state(relay_id))})
                 asyncio.ensure_future(_notify_off())
                 return 200, {"ok": True, "mode": "momentary", "duration_s": duration}
             else:  # manual
-                await self.relay.toggle(relay_id)
+                if not await self.relay.toggle(relay_id):
+                    return 503, {"error": "Kontroler przekaznikow niepodlaczony"}
                 state = self.relay.get_state(relay_id)
                 await self.hub.broadcast({"type": "relay_state", "id": relay_id, "state": state})
                 return 200, {"ok": True, "mode": "manual", "state": state}
@@ -3680,6 +3715,11 @@ class App:
             data = body.get("backup", body)  # accept {backup:{...}} or directly
             if not isinstance(data, dict):
                 return 400, {"error": "Nieprawidlowy format backupu"}
+            if data.get("users") is not None and not (
+                    isinstance(data["users"], list)
+                    and all(isinstance(u, dict) and u.get("id") and u.get("username") for u in data["users"])
+                    and any(u.get("role") == "admin" and u.get("active", True) for u in data["users"])):
+                return 400, {"error": "Kopia nie zawiera aktywnego konta administratora - nic nie zmieniono"}
             try:
                 await self._backup_before("restore")
             except BackupError as _e:
@@ -3689,7 +3729,7 @@ class App:
                 self.cfg = data["config"]
                 save_json(CFG_F, self.cfg)
                 restored.append("config")
-            if "users" in data and isinstance(data["users"], (list, dict)):
+            if isinstance(data.get("users"), list):
                 self.users = data["users"]
                 save_json(USR_F, self.users)
                 restored.append("users")
@@ -3762,6 +3802,10 @@ class App:
             if self.radio_lock["user_id"] and self.radio_lock["user_id"] != uid and role != "admin":
                 holder = self.radio_lock["username"]
                 return 409, {"error": f"Radio zajete przez {holder}. Popros o zwolnienie."}
+            _prev = self.radio_lock["user_id"]
+            if _prev and _prev != uid:
+                # An admin takes it from somebody: nothing of theirs stays on air
+                await self._stop_unattended_tx(_prev)
             self._lock_radio({"id": uid, "username": user.get("username",""),
                               "callsign": u_obj.get("callsign", user.get("username",""))})
             await self.hub.broadcast({**self._radio_lock_state(), "online": self._online_users_state()})
@@ -4444,7 +4488,7 @@ class App:
             # admin explicitly denied CW access to.
             if not self._has_perm(uid, role, "cw"):
                 return 403, {"ok": False, "error": "Brak uprawnien (CW)"}
-            if role != "admin" and not self._user_has_lock(uid):
+            if not self._user_has_lock(uid):
                 holder = self.radio_lock["callsign"] or self.radio_lock["username"] or ""
                 msg_err = f"CW zablokowany — radio ma {holder}" if holder else "CW zablokowany — najpierw przejmij radio"
                 return 403, {"ok": False, "error": msg_err}
@@ -4452,7 +4496,7 @@ class App:
             # Firing a second macro before the first finishes made both texts
             # overlap in the rig's CW buffer (garbled / truncated output). One
             # transmission at a time — the operator waits for it to finish.
-            if getattr(self, "_cw_tx_busy", False):
+            if self._cw_tx_busy or time.time() < self._cw_until:
                 return 200, {"ok": False, "error": "CW zajete — trwa nadawanie, poczekaj"}
             if not self._is_band_allowed():
                 return 403, {"ok": False, "error": "TX zablokowany — pasmo niedozwolone przez admina"}
@@ -4480,6 +4524,11 @@ class App:
                 method_cw = "dtr"
             wpm = int(self.rig.level_values.get("KEYSPD", 18) or 18)
             print(f"[cw] method {method_cw!r}, port={self.cfg.get('cwDtrPort','') or '(same as CI-V)'}", flush=True)
+            try:
+                duration_s = self.rig._cw_text_duration_s(text, wpm) + 0.15
+            except Exception:
+                duration_s = len(text) * 10 * 1.2 / max(5, wpm)
+            duration_s = max(0.3, duration_s)
             self._cw_tx_busy = True
             # cw_tx_start drives the live sidetone (public/js/cw_sidetone.js)
             # - the keyer thread shapes real dits/dahs on the DTR/RTS line,
@@ -4487,7 +4536,8 @@ class App:
             # same-content, same-WPM tone locally instead.
             await self.hub.broadcast({"type": "cw_tx_start", "text": text, "wpm": wpm})
             await self.hub.broadcast({"type": "cw_sending", "text": text,
-                                       "method": method_cw, "wpm": wpm})
+                                       "method": method_cw, "wpm": wpm,
+                                       "duration": round(duration_s, 1)})
             try:
                 try:
                     # Approximate PTT indicator for connected clients - the
@@ -4501,33 +4551,27 @@ class App:
             finally:
                 self._cw_tx_busy = False
 
-            # send_cw_dtr_rts() is fire-and-forget (spawns a background
-            # keyer thread and returns immediately) - there's no other
-            # signal for when that thread actually finishes keying, so this
-            # timer is the only way to know. Use the SAME exact Morse timing
-            # as the rig (civ._cw_text_duration_s) instead of a flat guess.
-            try:
-                duration_s = self.rig._cw_text_duration_s(text, wpm) + 0.15
-            except Exception:
-                dit_ms = 1200.0 / max(5, wpm)
-                duration_s = len(text) * 10 * dit_ms / 1000.0
-            duration_s = min(60.0, max(0.3, duration_s))
+            # send_cw_dtr_rts() only starts a background keyer thread, so the end
+            # is counted from the Morse timing and confirmed by the thread.
+            self._cw_uid, self._cw_until = uid, time.time() + duration_s + 5
+            keyer = getattr(self.rig, "_keyer_th", None)
             async def _cw_done_after(delay):
                 await asyncio.sleep(delay)
+                while keyer is not None and keyer.is_alive() is True and time.time() < self._cw_until:
+                    await asyncio.sleep(0.05)
+                self._cw_until, self._cw_done_task = 0.0, None
                 await self.hub.broadcast({"type": "ptt", "ptt": False})
                 await self.hub.broadcast({"type": "cw_done"})
-            asyncio.create_task(_cw_done_after(duration_s))
+            self._cw_done_task = asyncio.create_task(_cw_done_after(duration_s))
             return 200, {"ok": True}
 
         if p == "/api/cw/stop" and method == "POST":
-            if role == "viewer":
-                return 403, {"ok": False, "error": "Brak uprawnien (CW)"}
-            if not self.rig.sim:
-                try:
-                    await self.rig.stop_cw_dtr_rts()
-                except Exception as e:
-                    return 200, {"ok": False, "error": str(e)}
-            await self.hub.broadcast({"type": "cw_stopped"})
+            if not self._can_operate_tx(uid, role):
+                return 403, {"ok": False, "error": "Tylko osoba trzymajaca TRX moze zatrzymac nadawanie"}
+            try:
+                await self._cw_stop()
+            except Exception as e:
+                return 200, {"ok": False, "error": str(e)}
             return 200, {"ok": True}
 
         if p == "/api/cw/status" and method == "GET":
@@ -4665,7 +4709,11 @@ class App:
                 return 403, {"error": msg_err}
             rot = self.get_rot(int(m.group(1)))
             if not rot: return 404, {"error": "Rotator nie znaleziony"}
-            rot.go_to(float(body.get("az", 0)))
+            try:
+                if not rot.go_to(float(body.get("az"))):
+                    return 503, {"error": "Sterownik rotora nie odpowiada"}
+            except (TypeError, ValueError):
+                return 400, {"error": "Nieprawidlowy azymut"}
             return 200, {"ok": True}
 
         m = re.match(r"^/api/rotator/(\d+)/stop$", p)
@@ -4687,69 +4735,31 @@ class App:
             # Rotator.stop in rotator.py) - surface that here instead of
             # always claiming success, so the operator gets a real error
             # instead of a false "stopped" when the port write failed.
-            if not rot.stop():
+            if not await asyncio.to_thread(rot.stop):
                 return 200, {"ok": False, "error": "Nie udało się wysłać STOP do rotora (port nie odpowiada)"}
             return 200, {"ok": True}
 
         m = re.match(r"^/api/rotator/(\d+)/test$", p)
         if m and method == "POST":
+            if not self._has_perm(uid, role, "settings"): return 403, {"error": "Brak uprawnien (ustawienia serwera)"}
             rot = self.get_rot(int(m.group(1)))
             if not rot:
                 return 200, {"testOk": False, "testMsg": "Rotator nie znaleziony"}
-            # REAL connection test: try connecting and reading the position
-            # from the COM port. The previous version only returned the
-            # stored state (and in the wrong fields — hence 'undefined' in
-            # the UI). Now we actively poll the rotor to confirm the port responds.
-            driver = getattr(rot, "model", "") or getattr(rot, "driver_type", "") or "?"
-            _was_sim_before = getattr(rot, "sim", False)
-            try:
-                # Try connecting if not already connected. NOTE: the
-                # rotor's connect() does NOT raise on error - it silently
-                # sets sim=True and returns False. So we must check the
-                # RESULT, otherwise a dead port would masquerade as a
-                # successful "simulation".
-                if not getattr(rot, "connected", False) and not _was_sim_before:
-                    try:
-                        ok = await asyncio.wait_for(
-                            asyncio.to_thread(rot.connect), timeout=6.0)
-                    except asyncio.TimeoutError:
-                        return 200, {"testOk": False, "driverType": driver,
-                                     "testMsg": "Timeout przy otwieraniu portu (6s)"}
-                    except Exception as _ce:
-                        return 200, {"testOk": False, "driverType": driver,
-                                     "testMsg": f"Nie moge otworzyc portu: {_ce}"}
-                    # connect() returned False and the rotor fell back to sim => the port is dead
-                    if not ok and getattr(rot, "sim", False) and not _was_sim_before:
-                        _err = getattr(rot, "last_err", "") or \
-                               f"Port {getattr(rot, 'port', '?')} nie odpowiada"
-                        return 200, {"testOk": False, "driverType": driver,
-                                     "testMsg": f"Połączenie nieudane: {_err}"}
-                # Read the position from the port — this confirms the
-                # rotor is responding. _read_pos blocks on the serial port,
-                # so it's run in a thread with a timeout (like the
-                # watchdog), so a dead port doesn't hang the server.
-                try:
-                    az = await asyncio.wait_for(
-                        asyncio.to_thread(rot._read_pos, 3.0), timeout=5.0)
-                except asyncio.TimeoutError:
-                    return 200, {"testOk": False, "driverType": driver,
-                                 "testMsg": "Port nie odpowiada (timeout 5s)"}
-                except Exception as _re:
-                    return 200, {"testOk": False, "driverType": driver,
-                                 "testMsg": f"Brak odpowiedzi z portu: {_re}"}
-                if az is None:
-                    az = getattr(rot, "az", None)
-                # Real simulation (configured from the start), not an emergency fallback
-                if _was_sim_before and getattr(rot, "sim", False):
-                    return 200, {"testOk": True, "driverType": "SYMULACJA",
-                                 "testPos": {"az": round(float(az or 0), 1)},
-                                 "testMsg": "Tryb symulacji (brak fizycznego portu)"}
-                return 200, {"testOk": True, "driverType": driver,
-                             "testPos": {"az": round(float(az or 0), 1)},
-                             "testMsg": "Port odpowiada"}
-            except Exception as e:
-                return 200, {"testOk": False, "driverType": driver,
-                             "testMsg": str(e)}
+            if rot.sim:
+                return 200, {"testOk": True, "driverType": "SYMULACJA",
+                             "testPos": {"az": round(rot.az, 1)},
+                             "testMsg": "Tryb symulacji (brak fizycznego portu)"}
+            # A real question to the controller, in a thread (the port blocks)
+            def _test():
+                if not rot.connected:
+                    return rot.az if rot.connect() else None
+                return rot._read_pos(3.0)
+            az = await asyncio.to_thread(_test)
+            if az is None:
+                return 200, {"testOk": False, "driverType": rot.model,
+                             "testMsg": f"Połączenie nieudane: {rot.last_err or 'brak odpowiedzi'}"}
+            return 200, {"testOk": True, "driverType": rot.model,
+                         "testPos": {"az": round(az, 1)}, "testMsg": "Port odpowiada"}
 
         if p == "/api/rotator/config" and method == "POST":
             if not self._has_perm(uid, role, "settings"): return 403, {"error": "Brak uprawnien (ustawienia serwera)"}
@@ -4783,6 +4793,10 @@ class App:
             _un = body.get("username", "").strip()
             if not _un or len(_un) > 32 or not re.match(r'^[A-Za-z0-9_.\-]+$', _un):
                 return 400, {"error": "Nazwa uzytkownika: 1-32 znakow, tylko litery, cyfry, . _ -"}
+            if self.find_user(_un):
+                return 400, {"error": "Taka nazwa uzytkownika juz istnieje"}
+            if len(str(body.get("password") or "")) < 8:
+                return 400, {"error": "Haslo musi miec minimum 8 znakow"}
             _cs = body.get("callsign", "").strip().upper()
             if _cs and not re.match(r'^[A-Z0-9/]{1,16}$', _cs):
                 return 400, {"error": "Znak wywolawczy: tylko litery, cyfry i / (max 16)"}
@@ -4797,7 +4811,7 @@ class App:
                 return 400, {"error": "Nieprawidlowa rola (admin/operator/viewer)"}
             new_u = {"id": str(int(time.time()*1000)),
                      "username": _un,
-                     "password": hash_pw_secure(body.get("password", "changeme")),
+                     "password": hash_pw_secure(body["password"]),
                      "role": _role, "active": True,
                      "name":        _nm,
                      "callsign":    _cs,
@@ -4847,6 +4861,8 @@ class App:
             _old_access = (u.get("role"), u.get("active", True))
             _pw_set = False
             if "password"    in body and body["password"]:
+                if len(str(body["password"])) < 8:
+                    return 400, {"error": "Haslo musi miec minimum 8 znakow"}
                 u["password"] = hash_pw_secure(body["password"])
                 # Same as change-password/admin-reset: a new password must
                 # end every existing session of that user.
@@ -4883,6 +4899,13 @@ class App:
             return 200, {"ok": True}
 
         if p.startswith("/api/scope"):
+            # One scope shared by everybody watching: only the TRX holder
+            # changes it. An admin has to take the TRX as well.
+            _holder = self.radio_lock.get("user_id")
+            if not _holder:
+                return 403, {"ok": False, "error": "Najpierw przejmij TRX (przycisk 'PRZEJMIJ TRX' w panelu OPERATORZY)"}
+            if _holder != uid:
+                return 403, {"ok": False, "error": f"TRX jest w rekach: {self.radio_lock.get('callsign') or self.radio_lock.get('username') or '?'}"}
             # Scope only available in direct CI-V mode AND on a model whose
             # profile actually claims scope hardware - CIV_NATIVE_MODELS now
             # also includes CI-V radios with NO scope (e.g. IC-746), so
@@ -5011,6 +5034,7 @@ class App:
             # TRX holder (or admin) may halt and reset the FT8 sequence.
             if not self._can_operate_tx(uid, role):
                 return 403, {"error": "Tylko osoba trzymajaca TRX moze zatrzymac nadawanie"}
+            self._skip_partner()
             self._ft8_tx_abort = True
             # Invalidate ANY message already scheduled (waiting for its window
             # or for the end of the present transmission), automatic or manual:
@@ -5586,15 +5610,20 @@ class App:
                     _u_obj = self.find_user_by_id(uid)
                     body["my_call"] = ((_u_obj or {}).get("callsign")
                                         or user.get("username", ""))
+                if (body.get("call") or "").strip() and not (
+                        qso_db.valid_date(body.get("qso_date")) and qso_db.valid_time(body.get("time_on"))):
+                    raise ValueError("Podaj poprawną datę i godzinę")
                 self._contest_fill(uid, body)
                 qso = qso_db.add_qso(uid, body)
+                if qso.get("duplicate"):        # already there: nothing to send or show again
+                    return 200, {"ok": True, "id": qso["id"], "duplicate": True}
                 # Push to CloudLog if configured
                 self._upload_qso(uid, qso)
                 # Live-update the automation mini-log (WSJT-X page) - the
                 # same broadcast as on auto-save from the automation (see
                 # "QSO SAVED to the log" in _process_auto_qso) - one
                 # message type for both save paths (manual and automatic).
-                await self.hub.broadcast({"type": "qso_logged", "qso": qso})
+                await self._send_user(uid, {"type": "qso_logged", "qso": qso})
                 return 200, {"ok": True, "id": qso["id"]}
             except ValueError as e:
                 return 400, {"ok": False, "error": str(e)}
@@ -6029,7 +6058,7 @@ class App:
                     if not existing or not existing.is_connected():
                         asyncio.ensure_future(self.dxcluster.connect_user(
                             uid, dx_cfg["host"], int(dx_cfg.get("port", 7300)),
-                            dx_cfg["login"], decrypt_secret(dx_cfg.get("password", ""))
+                            dx_cfg["login"], decrypt_secret(dx_cfg.get("password", "")), auto=True
                         ))
 
         try:
@@ -6041,6 +6070,7 @@ class App:
                 "bandwidth": self.rig.bw, "ptt": self.rig.ptt,
                 "filterNum": self.rig.filter_num,
                 "preamp": self.rig.preamp, "attenuator": self.rig.attenuator,
+                "tuner": self.rig.tuner,
                 "split": self.rig.split, "freqB": self.rig.freq_b,
                 "vfo": getattr(self.rig, "vfo", "VFOA"),
                 "callsign": CALLSIGN, "locator": LOCATOR,
@@ -6094,6 +6124,7 @@ class App:
                 "enabled": self._auto_seq_enabled,
                 "state": self._qso_engine.state,
                 "partner": self._qso_engine.partner_call,
+                "cqCalling": bool(self._cq_calling),
                 # FIX: _ft8_operator_present
                 # is set False by "ft8_timer_expired" (the Tx Watchdog) and
                 # only ever set back True by an explicit "ft8_timer_confirm"
@@ -6128,6 +6159,11 @@ class App:
                 "type": "ft8_rx_status",
                 "enabled": self._ft8_rx_enabled,
             }))
+            for _m in ({"type": "ft8_decode_mode", "mode": self._ft8_decode_mode},
+                       {"type": "ft8_tx_period", "period": self._ft8_tx_period},
+                       {"type": "ft8_rx_freq", "freqHz": self._ft8_rx_freq_hz},
+                       {"type": "ft8_tx_freq", "freqHz": self._ft8_tx_freq_hz, "frozen": self._ft8_tx_frozen}):
+                await ws.send_json(_m)
             # Chat history - session-only (self._chat_history is an
             # in-memory ring buffer, see the chat_send handler below), so
             # a freshly (re)connected client needs this snapshot to see
@@ -6146,8 +6182,8 @@ class App:
                         # any logged-in client (even a viewer) could push
                         # audio into the radio's TX input and have it mixed
                         # into the operator's transmission. Same rule as
-                        # ptt/webrtc_tx_on in _ws_msg: lock holder or admin.
-                        if role == "viewer" or (role != "admin" and not self._user_has_lock(uid)):
+                        # ptt/webrtc_tx_on in _ws_msg: lock holder.
+                        if role == "viewer" or not self._user_has_lock(uid):
                             continue
                         if not self.audio.tx_active:
                             dev = self.cfg.get("audio", {}).get("txDevice")
@@ -6200,7 +6236,7 @@ class App:
                             # (automatic, not user-driven): 'ping' (client
                             # heartbeat, every 30s) and 'subscribe' (sent
                             # once on connect/reconnect).
-                            if t not in ("ping", "subscribe", "ptt_keep"):
+                            if t not in ("ping", "subscribe", "ptt_keep", "freq_get"):
                                 self.touch_activity(uid)
                             await self._ws_msg(data, ws, role)
                     except Exception as e:
@@ -6234,7 +6270,9 @@ class App:
             # once WebRTC's own ICE consent-freshness checks detect the
             # peer is truly gone, and closes itself independently of this
             # bookkeeping dict.
-            self._webrtc_rx_senders.pop(ws, None)
+            _rx = self._webrtc_rx_senders.pop(ws, None)
+            if _rx and _rx.unanswered:      # its answer can no longer arrive
+                asyncio.ensure_future(_rx.close())
             # Remove from the online list and notify the others
             self.online_users.pop(ws, None)
             self.radio_requests.pop(uid, None)
@@ -6301,7 +6339,7 @@ class App:
                                       "online": self._online_users_state(), **_st})
         elif uid == self._ft8_rx_owner_uid and self._ft8_rx_enabled:
             await self._stop_wsjtx_auto("rozłączenie sesji")
-        # An admin can transmit without holding the radio - stop that too.
+        # Whatever is left of it, also when the TRX was given up before.
         await self._stop_unattended_tx(uid)
 
     async def com_bridge_ws_handler(self, request: web.Request) -> web.WebSocketResponse:
@@ -6642,12 +6680,14 @@ class App:
         return have[1]
 
     @staticmethod
-    def _next_serial(rules: dict, qsos: list, band: str) -> int:
-        """Number to send now (0 = this contest has none)."""
+    def _next_serial(rules: dict, qsos: list, band: str, sent: dict | None = None) -> int:
+        """Number to send now (0 = this contest has none). sent = highest
+        numbers of deleted contacts per band."""
         if not rules["serial"]:
             return 0
         nums = [int(q["stx"]) for q in qsos if str(q["stx"]).isdigit()
                 and (rules["serial"] == "all" or q["band"].lower() == band.lower())]
+        nums += [n for b, n in (sent or {}).items() if rules["serial"] == "all" or b == band.lower()]
         return max(nums, default=0) + 1
 
     def _grid_contest(self, uid) -> bool:
@@ -6683,14 +6723,14 @@ class App:
         body["exch"] = {f["k"]: str(ex[f["k"]]).strip().upper()[:20] for f in rules["fields"]
                         if ex.get(f["k"]) and f["k"] not in ("rst", "nr", "loc")}
         if rules["serial"] and not str(body.get("stx") or "").strip():
-            body["stx"] = self._next_serial(rules, qso_db.contest_qsos(uid, cid), str(body.get("band") or ""))
+            body["stx"] = self._next_serial(rules, qso_db.contest_qsos(uid, cid), str(body.get("band") or ""), s["nrs"])
 
     def _contest_state(self, uid, s: dict, band: str = "", last: int = 50) -> dict:
         qsos = qso_db.contest_qsos(uid, s["id"])
         sc = contest.score(s["def"], qsos, s["call"], s["grid"], self._countries(), s["my"])
         per = sc.pop("per_qso")
         return {**{k: s[k] for k in ("id", "name", "def", "call", "grid", "my", "station", "started", "ended")},
-                "score": sc, "next": self._next_serial(s["def"], qsos, band),
+                "score": sc, "next": self._next_serial(s["def"], qsos, band, s["nrs"]),
                 "last": [{**{k: q[k] for k in ("id", "call", "band", "mode", "qso_date", "time_on", "rst_sent", "rst_rcvd",
                                                "stx", "srx", "gridsquare", "exch")}, **r,
                           "sent": contest.sent_exchange(s["def"], q, s["my"]), "rcvd": contest.rcvd_exchange(s["def"], q)}
@@ -6877,6 +6917,12 @@ class App:
                     skip.add((uid, service))
                     wait = self._UPLOAD_WAIT[min(row["tries"], len(self._UPLOAD_WAIT) - 1)]
                     await asyncio.to_thread(qso_db.upload_later, row, time.time() + wait)
+
+    async def _send_user(self, uid, msg: dict):
+        for ws, o in list(self.online_users.items()):
+            if o.get("user_id") == uid:
+                try: await ws.send_json(msg)
+                except Exception: pass
 
     async def _toast_user(self, uid, text: str, level: str = "warning"):
         for ws, o in list(self.online_users.items()):
@@ -7218,6 +7264,26 @@ class App:
         s = s if split is None else bool(split)
         return band(b if s else a) != now or (s and band(a) != band(b))
 
+    async def _rig_set(self, ws, call, what: str) -> bool:
+        """Run a set command of the radio; the sender is told when it failed."""
+        try:
+            ok = await call
+        except Exception as e:
+            print(f"[rig] {what}: {type(e).__name__}: {e}", flush=True)
+            ok = False
+        if ok is False:
+            await ws.send_json({"type": "toast", "msg": f"⚠ Radio nie przyjęło zmiany: {what}", "level": "error"})
+        return ok is not False
+
+    @staticmethod
+    def _hz(v):
+        """A frequency sent by a page as whole Hz, None when it makes no sense."""
+        try:
+            hz = int(float(v))
+        except (TypeError, ValueError, OverflowError):
+            return None
+        return hz if 100_000 <= hz <= 11_000_000_000 else None
+
     async def _vfo_guard(self, ws, **change) -> bool:
         """True = the change was refused, and the sender told. The page has
         already drawn the new frequency and ignores the server's one for a
@@ -7244,12 +7310,11 @@ class App:
 
     def _can_control_radio(self, ws, role: str) -> tuple[bool, str]:
         """Check whether the user may perform a radio-control action.
-        Returns (allowed, reason). Admin always has the right. Regular
-        users only when holding radio_lock. Without the lock they can only
-        WATCH (they see everything live, but can't change anything).
+        Returns (allowed, reason). Only whoever holds radio_lock, an admin
+        too. Without the lock they can only WATCH (they see everything live,
+        but can't change anything); stopping a transmission is separate, see
+        _can_operate_tx.
         """
-        if role == "admin":
-            return True, ""
         # FIX (2026-09-03): found while auditing granular permissions -
         # this never explicitly refused role=="viewer", relying entirely
         # on radio_lock never being held by a viewer. That assumption was
@@ -7388,6 +7453,16 @@ class App:
         if msg.get("type") == "rig_reconnected":
             if self.hub._loop and self.hub._loop.is_running():
                 asyncio.run_coroutine_threadsafe(self._on_rig_reconnected(), self.hub._loop)
+            return
+        if msg.get("type") == "rig_power":
+            # Switched off or on at the radio itself
+            self._rig_power_on = msg["on"]
+            if msg["on"]:
+                if self.hub._loop and self.hub._loop.is_running():
+                    asyncio.run_coroutine_threadsafe(self._verify_radio_awake_and_start_scope(), self.hub._loop)
+            else:
+                self.hub.broadcast_sync({"type": "power_state", "value": False})
+                self.hub.broadcast_sync({"type": "scope_reset"})
             return
         self.hub.broadcast_sync(msg)
 
@@ -7556,6 +7631,12 @@ class App:
                                    "actions": dyn["actions"], "sliders": dyn["sliders"]})
         print("[rig] reconnect — rig_features sent to clients")
 
+    def _other_tx(self) -> bool:
+        """FT8/FT4 (also waiting for its window), TUNE, a recorded message or
+        DIGI uses the TX sound card: the end of a microphone must not close it."""
+        return bool(self._ft8_tx_lock.locked() or self._tune_active
+                    or getattr(self, "_vk_playing", None) or self._digi.tx_on)
+
     def _webrtc_tx_start(self):
         """Hook called when the WebRTC audio track starts transmitting."""
         print("[webrtc] TX track active")
@@ -7563,8 +7644,32 @@ class App:
     def _webrtc_tx_stop(self):
         """Hook called when the WebRTC audio track ends."""
         print("[webrtc] TX track ended")
-        if self.audio.tx_active:
+        if self.audio.tx_active and not self._other_tx():
             self.audio.stop_tx()
+
+    def _aside(self, key, step):
+        """Runs an audio negotiation step outside the client's message loop.
+        Gathering ICE candidates takes up to 5 s, and until then the loop would
+        not read the client's next messages, STOP TX and PTT included. Steps
+        with the same key keep their order."""
+        jobs = self._rtc_jobs.setdefault(key, [])
+        prev = jobs[-1:]
+
+        async def run():
+            try:
+                if prev:
+                    await asyncio.wait(prev)
+                await step
+            except asyncio.CancelledError:
+                step.close()
+                raise
+            except Exception as e:
+                print(f"[webrtc] negotiation: {e}", flush=True)
+            finally:
+                jobs.remove(asyncio.current_task())
+                if not jobs and self._rtc_jobs.get(key) is jobs:
+                    del self._rtc_jobs[key]
+        jobs.append(asyncio.create_task(run()))
 
     def _log_rx_webrtc_listeners(self):
         """Logs the current WebRTC RX listener count alongside total process
@@ -7619,7 +7724,7 @@ class App:
         uid = self.online_users.get(ws, {}).get("user_id", "")
 
         # ── Radio Lock: verify the lock for radio-control actions ────────
-        # Admin can always. A regular user must be "holding" the radio.
+        # Everybody, an admin too, must be "holding" the radio.
         # Read-only actions (audio/waterfall subscription, fetching state)
         # are always allowed.
         _CONTROL_TYPES = {
@@ -7659,6 +7764,8 @@ class App:
             "webrtc_tx_on",
             # Recorded voice message on air (voice keyer) - same gate as ptt.
             "voice_play",
+            # Sliders of the radio (volume, squelch, power, microphone gain...)
+            "level",
         }
 
         # ── VIEWER: HARD WHITELIST ──────────────────
@@ -7702,7 +7809,8 @@ class App:
             })
             return
 
-        if t in _CONTROL_TYPES and role != "admin":
+        _unkey = t == "ptt" and not msg.get("ptt") and self._may_unkey(uid, role)
+        if t in _CONTROL_TYPES and not _unkey:
             # Find the sender's uid via ws in online_users
             sender = self.online_users.get(ws, {})
             sender_uid = sender.get("user_id", "")
@@ -7733,10 +7841,14 @@ class App:
             "wsjtx_tx_start", "wsjtx_tx_stop",
             "voice_stop", "digi_halt",
         }
+        # An admin's page that only watches must not send them either.
+        _TIMER = ("ft8_timer_expired", "ft8_timer_confirm")
+        if t in _TIMER and self.radio_lock.get("user_id") and not self._user_has_lock(uid):
+            return
         if t in _HOLDER_ONLY_TYPES and not self._can_operate_tx(uid, role):
             # The safety-timer signals are sent automatically by the page
             # (FT8Timer), not by a click - ignore them silently.
-            if t in ("ft8_timer_expired", "ft8_timer_confirm"):
+            if t in _TIMER:
                 return
             holder = self.radio_lock.get("callsign") or self.radio_lock.get("username") or ""
             await ws.send_str(json.dumps({
@@ -7855,8 +7967,8 @@ class App:
                     self._freq_blocked_toast_at = _now_fb
                     await ws.send_json({"type": "toast", "msg": "⛔ Zmiana częstotliwości niedostępna dla tego radia", "level": "error"})
                 return
-            hz = int(msg.get("freq", self.rig.freq))
-            if await self._vfo_guard(ws, freq=hz):
+            hz = self._hz(msg.get("freq", self.rig.freq))
+            if hz is None or await self._vfo_guard(ws, freq=hz):
                 return
             # NOTE (perf): removed the per-freq print — while scrolling
             # the VFO, freq changes ~20x/s, the print was flooding the event loop.
@@ -7867,6 +7979,9 @@ class App:
                 except Exception as _e:
                     print(f"[rig] set_freq error: {_e}")
             await self.hub.broadcast({"type": "freq", "freq": hz}, skip=ws)
+
+        elif t == "freq_get":
+            await ws.send_json({"type": "freq", "freq": self.rig.freq})
 
         elif t == "mode":
             can, why = self._can_control_radio(ws, role)
@@ -7879,20 +7994,22 @@ class App:
             if not self._feature_allowed("mode_set", role):
                 await ws.send_json({"type": "toast", "msg": "⛔ Zmiana trybu niedostępna dla tego radia", "level": "error"})
                 return
-            prev_mode = self.rig.mode
-            self.rig.mode = msg.get("mode", self.rig.mode)
-            self.rig.bw   = int(msg.get("bandwidth", self.rig.bw))
+            mode = msg.get("mode") or self.rig.mode
+            if not isinstance(mode, str):
+                return
+            bw = int(msg.get("bandwidth", self.rig.bw))
             # filterNum: 1/2/3 = FIL1/2/3, selects WHICH filter configured
             # in the radio's menu to use (CI-V 06 <mode> <fil>) — doesn't
             # change the filter's width, only which of the three "slots" is active.
             fil = msg.get("filterNum")
-            if fil in (1, 2, 3):
-                self.rig.filter_num = fil
-            if not self.rig.sim:
-                try:
-                    await self.rig.set_mode(self.rig.mode, self.rig.bw, fil or 0)
-                except Exception as e:
-                    print(f"[rig] set_mode ERROR for mode={self.rig.mode!r} fil={fil}: {e!r}")
+            fil = fil if fil in (1, 2, 3) else 0
+            if self.rig.sim:
+                self.rig.mode, self.rig.bw = mode, bw
+                if fil:
+                    self.rig.filter_num = fil
+            else:
+                await self._rig_set(ws, self.rig.set_mode(mode, bw, fil), mode)
+            skip = ws if self.rig.mode == mode else None
 
             # We do NOT automatically enable BK-IN when switching to CW.
             # BK-IN (CI-V 16 47 01) makes the radio enter continuous TX
@@ -7902,7 +8019,7 @@ class App:
 
             await self.hub.broadcast({"type": "mode", "mode": self.rig.mode,
                                        "bandwidth": self.rig.bw,
-                                       "filterNum": self.rig.filter_num}, skip=ws)
+                                       "filterNum": self.rig.filter_num}, skip=skip)
 
         elif t == "ft8_qsy":
             # Retune to an FT8/FT4 band from the list in the WSJT-X panel
@@ -7946,8 +8063,8 @@ class App:
                         break
                     await asyncio.sleep(0.05)
                 print(f"[ft8] QSY: aborted in-flight TX, ptt={self.rig.ptt} before retune")
-            hz = int(msg.get("freq", self.rig.freq))
-            if await self._vfo_guard(ws, freq=hz):
+            hz = self._hz(msg.get("freq", self.rig.freq))
+            if hz is None or await self._vfo_guard(ws, freq=hz):
                 return
             # The target band must be allowed (same as for CQ/TX) — checked
             # BEFORE changing the radio's state, otherwise the FT8 band
@@ -7976,13 +8093,10 @@ class App:
             _wanted_mode = msg.get("mode") or "USB-D"
             if _wanted_mode == "USB-D" and not _supports_data_mode:
                 _wanted_mode = "USB"
-            self.rig.mode = _wanted_mode
-            self.rig.filter_num = 1
-            if not self.rig.sim:
-                try:
-                    await self.rig.set_mode(self.rig.mode, self.rig.bw, self.rig.filter_num)
-                except Exception as e:
-                    print(f"[ft8] ft8_qsy set_mode error: {e!r}")
+            if self.rig.sim:
+                self.rig.mode, self.rig.filter_num = _wanted_mode, 1
+            else:
+                await self._rig_set(ws, self.rig.set_mode(_wanted_mode, self.rig.bw, 1), _wanted_mode)
             self.rig.freq = hz
             if not self.rig.sim:
                 # FIX: set_freq() is fire-and-forget (no ACK check, by
@@ -8049,14 +8163,6 @@ class App:
                                      "msg": "⛔ PTT niedostępny dla tego radia (sprawdź panel funkcji radia)",
                                      "level": "error"})
                 return
-            # Check whether the user holds the radio — only the active operator or admin may TX
-            if bool(msg.get("ptt")) and role != "admin":
-                sender = self.online_users.get(ws, {})
-                sender_uid = sender.get("user_id", "")
-                if self.radio_lock["user_id"] and not self._user_has_lock(sender_uid):
-                    holder = self.radio_lock["callsign"] or self.radio_lock["username"] or "?"
-                    await self.hub.broadcast({"type": "toast", "msg": f"⛔ PTT zablokowany — radio ma {holder}", "level": "error"})
-                    return
             # Block TX on a disallowed band
             if bool(msg.get("ptt")) and not self._is_band_allowed():
                 await self.hub.broadcast({"type": "toast", "msg": "⛔ TX zablokowany — pasmo niedozwolone przez admina", "level": "error"})
@@ -8070,6 +8176,10 @@ class App:
                         "msg": f"⛔ TX zablokowany — split cross-band ({band_a} RX / {band_b} TX). Wylacz split lub ustaw VFO-B na to samo pasmo.",
                         "level": "error"})
                     return
+            if not msg.get("ptt") and time.time() < self._cw_until:
+                # PTT ends a CW text too: the keyer would go on keying the line
+                try: await self._cw_stop()
+                except Exception as e: print(f"[cw] stop error: {e}", flush=True)
             self.rig.ptt = bool(msg.get("ptt"))
             self._ptt_owner = ({"ws": ws, "uid": uid, "keep": None, "gone": None}
                                if self.rig.ptt else None)
@@ -8126,7 +8236,7 @@ class App:
                                     break
                             else:
                                 _stable = 0
-                            await asyncio.sleep(0.05)
+                            await asyncio.sleep(0.02)      # one frame
                         # The queue being empty only means Python handed
                         # the last audio to the sound card - its own output
                         # buffer (40 ms, see audio_stream.py) still has to
@@ -8144,6 +8254,9 @@ class App:
                 _qsize_before = _qsize_before.qsize() if _qsize_before is not None else "?"
                 try: await self.rig.set_ptt(self.rig.ptt)
                 except: pass
+                if msg.get("ptt") and not self.rig.ptt:
+                    self._ptt_owner = None
+                    await ws.send_json({"type": "toast", "msg": "⚠ Radio nie potwierdziło nadawania", "level": "error"})
                 _ptt_ms = (time.time() - _ptt_t0) * 1000.0
                 _pre_civ_ms = (_ptt_t0 - _ptt_recv_t0) * 1000.0  # our own gating/checks, before the CI-V call even starts
                 if VERBOSE:
@@ -8188,13 +8301,16 @@ class App:
             if not self._feature_allowed("split", role):
                 await ws.send_json({"type": "toast", "msg": "⛔ Split niedostępny dla tego radia", "level": "error"})
                 return
-            if await self._vfo_guard(ws, split=msg.get("split"), freq_b=int(msg.get("freqB", self.rig.freq_b))):
+            on = bool(msg.get("split"))
+            hz = self._hz(msg.get("freqB")) or self.rig.freq_b
+            if await self._vfo_guard(ws, split=on, freq_b=hz):
                 return
-            self.rig.split  = bool(msg.get("split"))
-            self.rig.freq_b = int(msg.get("freqB", self.rig.freq_b))
-            if not self.rig.sim:
-                try: await self.rig.set_split(self.rig.split)
-                except: pass
+            if self.rig.sim:
+                self.rig.split, self.rig.freq_b = on, hz
+            else:
+                if on and hz != self.rig.freq_b:      # the radio gets the VFO B seen on the page
+                    await self._rig_set(ws, self.rig.set_freq_b(hz), "VFO B")
+                await self._rig_set(ws, self.rig.set_split(on), "SPLIT")
             await self.hub.broadcast({"type": "split", "split": self.rig.split,
                                        "freqB": self.rig.freq_b})
 
@@ -8210,8 +8326,8 @@ class App:
             if not self._feature_allowed("freq_set", role):
                 await ws.send_json({"type": "toast", "msg": "⛔ Zmiana VFO-B niedostępna dla tego radia", "level": "error"})
                 return
-            hz = int(msg.get("freqB", self.rig.freq_b))
-            if await self._vfo_guard(ws, freq_b=hz):
+            hz = self._hz(msg.get("freqB", self.rig.freq_b))
+            if hz is None or await self._vfo_guard(ws, freq_b=hz):
                 return
             self.rig.freq_b = hz
             if not self.rig.sim and hasattr(self.rig, 'set_freq_b'):
@@ -8236,13 +8352,13 @@ class App:
             vfo = "VFOB" if str(msg.get("vfo", "VFOA")).upper() in ("VFOB", "B") else "VFOA"
             if vfo != getattr(self.rig, "vfo", "VFOA") and await self._vfo_guard(ws, swap=True):
                 return
-            self.rig.vfo = vfo
-            if not self.rig.sim:
-                try: await self.rig.set_vfo(vfo)
-                except Exception as e: print(f"[rig] set_vfo error: {e}")
+            if self.rig.sim:
+                self.rig.vfo = vfo
+            else:
+                await self._rig_set(ws, self.rig.set_vfo(vfo), vfo)
             # To EVERYONE (no skip): the vfo state syncs the buttons on
             # every client, including the sender (idempotent).
-            await self.hub.broadcast({"type": "vfo", "vfo": vfo})
+            await self.hub.broadcast({"type": "vfo", "vfo": self.rig.vfo})
 
         elif t == "vfo_op":
             # {type:'vfo_op', op:'swap'|'equalize'}
@@ -8263,15 +8379,8 @@ class App:
                 return
             if await self._vfo_guard(ws, **({"swap": True} if op == "swap" else {"freq_b": self.rig.freq})):
                 return
-            try:
-                if op == "swap":
-                    await self.rig.vfo_swap()
-                else:
-                    await self.rig.vfo_equalize()
-            except Exception as e:
-                print(f"[rig] vfo_op {op!r} error: {e}")
-                await ws.send_json({"type": "toast", "msg": f"⛔ {e}", "level": "error"})
-                return
+            await self._rig_set(ws, self.rig.vfo_swap() if op == "swap" else self.rig.vfo_equalize(),
+                                "A/B" if op == "swap" else "A=B")
 
             # After the operation, freq A is freshly read from the radio
             # (07 A0/B0 changes both VFO values) — in sim/fallback,
@@ -8292,11 +8401,10 @@ class App:
             if val not in (0, 1, 2):
                 return
             if not self.rig.sim:
-                try: await self.rig.set_preamp(val)
-                except Exception as e: print(f"[rig] set_preamp error: {e}")
+                await self._rig_set(ws, self.rig.set_preamp(val), "P.AMP")
             else:
                 self.rig.preamp = val
-            await self.hub.broadcast({"type": "preamp", "value": self.rig.preamp}, skip=ws)
+            await self.hub.broadcast({"type": "preamp", "value": self.rig.preamp})
 
         elif t == "attenuator":
             # {type:'attenuator', value: bool} -> CI-V 11 (00=OFF, 20=ON 20dB)
@@ -8309,11 +8417,10 @@ class App:
                 return
             val = bool(msg.get("value", False))
             if not self.rig.sim:
-                try: await self.rig.set_attenuator(val)
-                except Exception as e: print(f"[rig] set_attenuator error: {e}")
+                await self._rig_set(ws, self.rig.set_attenuator(val), "ATT")
             else:
                 self.rig.attenuator = val
-            await self.hub.broadcast({"type": "attenuator", "value": self.rig.attenuator}, skip=ws)
+            await self.hub.broadcast({"type": "attenuator", "value": self.rig.attenuator})
 
         elif t == "tuner":
             # {type:'tuner', value: bool} -> CI-V 1C 01 <00|01> (Tuner OFF/ON)
@@ -8332,11 +8439,10 @@ class App:
                 return
             val = bool(msg.get("value", False))
             if not self.rig.sim:
-                try: await self.rig.set_tuner(val)
-                except Exception as e: print(f"[rig] set_tuner error: {e}")
+                await self._rig_set(ws, self.rig.set_tuner(val), "TUNER")
             else:
                 self.rig.tuner = val
-            await self.hub.broadcast({"type": "tuner", "value": self.rig.tuner}, skip=ws)
+            await self.hub.broadcast({"type": "tuner", "value": self.rig.tuner})
 
         elif t == "tuner_autotune":
             # {type:'tuner_autotune'} -> CI-V 1C 01 01 + 1C 01 02 (START of
@@ -8354,6 +8460,9 @@ class App:
             # the admin wants to keep off, is now its own toggle).
             if not self._feature_allowed("autotune", role):
                 await ws.send_json({"type": "toast", "msg": "⛔ Autotune niedostępny dla tego radia", "level": "error"})
+                return
+            if not self._is_band_allowed():
+                await ws.send_json({"type": "toast", "msg": "⛔ TX zablokowany — pasmo niedozwolone przez admina", "level": "error"})
                 return
             if (await self._is_split_cross_band())[0]:
                 await ws.send_json({"type": "toast", "msg": "⛔ TX zablokowany — split między pasmami", "level": "error"})
@@ -8386,8 +8495,8 @@ class App:
             if lvl == "RFPOWER": self.rig.rf_power = val
             if lvl == "SQL":     self.rig.squelch  = val
             if not self.rig.sim:
-                try: await self.rig.set_level(lvl, val)
-                except: pass
+                if not await self._rig_set(ws, self.rig.set_level(lvl, val), str(lvl)):
+                    return
             # Broadcast to other clients
             await self.hub.broadcast({"type":"level","param":lvl,"value":val}, skip=ws)
 
@@ -8424,16 +8533,13 @@ class App:
             if not call_to or not call_de or not report:
                 await ws.send_json({"type": "ft8_tx_error", "error": "Brak callTo/callDe/report"})
                 return
-            # Radio lock: only the operator holding the radio (or admin)
-            # may transmit FT8 - the same condition as for manual PTT
-            # (elif t == "ptt" above). Without this, any connected client
-            # (even in view-only mode, without the lock) could trigger a
-            # real TX via WS, completely bypassing the radio-ownership system.
-            _sender = self.online_users.get(ws, {})
-            _sender_uid = _sender.get("user_id", "")
-            if self.radio_lock["user_id"] and not self._user_has_lock(_sender_uid) and role != "admin":
-                _holder = self.radio_lock["callsign"] or self.radio_lock["username"] or "?"
-                await self.hub.broadcast({"type": "toast", "msg": f"⛔ FT8 TX zablokowany — radio ma {_holder}", "level": "error"})
+            # Only the operator holding the radio, with the PTT permission
+            _sender_uid = uid
+            can, why = self._can_control_radio(ws, role)
+            if can and not self._has_perm(uid, role, "ptt"):
+                can, why = False, "FT8 TX niedostepny (brak uprawnien PTT)"
+            if not can:
+                await ws.send_json({"type": "toast", "msg": f"⛔ {why}", "level": "error"})
                 return
             # The same message is on the air right now (a second press)
             if not is_hound and self._ft8_on_air == (call_to, report, r_flag):
@@ -8447,6 +8553,11 @@ class App:
             # untouched/stale.
             if _sender_uid:
                 self._autoqso_uid = _sender_uid
+            await self._auto_start_here()
+            if call_to == "CQ":
+                self._auto_skip.clear()
+            else:
+                self._auto_skip.discard(qso_engine.base_call(call_to))
             # If audioFreq was given — override the TX freq BEFORE encoding.
             # Used by Hound mode, which transmits on different frequencies
             # (CQ call >1000Hz, then R+RPT in the Fox's 300-540 Hz slot). We
@@ -8619,6 +8730,10 @@ class App:
                 # macro the operator actually just chose. Every manual send
                 # now updates it too, so a manually-picked macro gets
                 # retried with its own content, same as an automatic one.
+                if re.fullmatch(r"R?[+-]\d{1,2}", report):
+                    self._qso_engine.record_sent_report(report.lstrip("R"))     # this one goes to the log
+                    await self.hub.broadcast({"type": "auto_qso_status", "state": self._qso_engine.state,
+                                              "partner": call_to, "rstSent": report.lstrip("R")})
                 self._last_auto_tx_action = {'call_to': call_to, 'call_de': call_de,
                                               'report_or_grid': report, 'r_flag': r_flag}
             # The latest message wins: a number from the same counter as the
@@ -8686,7 +8801,14 @@ class App:
             # Stop TX from the frontend (HALT button, safety timer expiry).
             # Stops periodic CQ and the current transmission.
             print("[ft8] ft8_tx_stop - stopping TX and CQ")
+            if msg.get("hound"):
+                # Hound has ended: only its own message still waiting is dropped
+                if not self._qso_engine.is_active() and not self._cq_calling:
+                    self._autoqso_tx_seq += 1
+                    self._ft8_tx_abort = True
+                return
             self._digi.halt()
+            self._skip_partner()
             self._ft8_tx_abort = True
             self._autoqso_tx_seq += 1  # see the comment at REST /api/ft8/halt
             self._tune_stop = True
@@ -8984,6 +9106,7 @@ class App:
 
         elif t == "ft8_timer_confirm":
             self._ft8_operator_present = True
+            self._auto_skip.clear()         # the timer ended that contact, not the operator
             print("[autoqso] Operator confirmed presence — automation unlocked")
 
         elif t == "ft8_start_auto_qso":
@@ -8998,16 +9121,18 @@ class App:
             user_info = self.online_users.get(ws, {})
             user_call = user_info.get("callsign", "").strip().upper()
             user_uid  = user_info.get("user_id")
-            # Radio lock: only the operator holding the radio (or admin)
-            # may start an automatic QSO - see the identical condition in
-            # "ft8_tx" above.
-            if self.radio_lock["user_id"] and not self._user_has_lock(user_uid) and role != "admin":
-                _holder = self.radio_lock["callsign"] or self.radio_lock["username"] or "?"
-                await self.hub.broadcast({"type": "toast", "msg": f"⛔ FT8 TX zablokowany — radio ma {_holder}", "level": "error"})
+            # Only the operator holding the radio, with the PTT permission
+            can, why = self._can_control_radio(ws, role)
+            if can and not self._has_perm(uid, role, "ptt"):
+                can, why = False, "FT8 TX niedostepny (brak uprawnien PTT)"
+            if not can:
+                await ws.send_json({"type": "toast", "msg": f"⛔ {why}", "level": "error"})
                 return
             # Remember the operator's uid - needed to AUTO-SAVE the QSO to
             # their log when it completes (qso_complete).
             self._autoqso_uid = user_uid
+            await self._auto_start_here()
+            self._auto_skip.discard(qso_engine.base_call(call_de))
             if user_call:
                 u_obj = self.find_user_by_id(user_uid) or {}
                 user_grid = (u_obj.get("locator") or LOCATOR).strip().upper()[:4]
@@ -9063,8 +9188,12 @@ class App:
             if start_result and start_result.get("action") == "reply":
                 # The clicked decode was already the partner's reply (not a
                 # CQ) - the engine skipped Tx1, send the right step right away.
-                await self._dispatch_auto_reply(start_result, _partner_decode or {},
-                                                 tx_seq=self._reserve_tx_seq())
+                _seq = self._reserve_tx_seq()
+                if start_result.get("qso_complete"):
+                    self._final_tx_seq = _seq
+                await self._dispatch_auto_reply(start_result, _partner_decode or {}, tx_seq=_seq)
+                if start_result.get("qso_complete"):
+                    await self._log_completed_auto_qso(_partner_decode or {})
             else:
                 asyncio.create_task(self._send_auto_tx(
                     self._qso_engine.next_tx_action(), partner_decode=_partner_decode,
@@ -9076,6 +9205,7 @@ class App:
             # qso_engine.py), just drops the current station immediately
             # and goes back to answering whoever calls next (no queue).
             print(f"[autoqso] Manual abort of the QSO with {self._qso_engine.partner_call}")
+            self._skip_partner()
             self._qso_engine.abort_qso()
             self._autoqso_tx_seq += 1  # see the comment at REST /api/ft8/halt
             self._ft8_tx_abort = True
@@ -9171,12 +9301,15 @@ class App:
             # webrtc_tx_on/webrtc_tx_off below, which DO fire once per press
             # and keep the exact same open/close cadence the radio side had
             # before this change.
-            answer = await self.webrtc.handle_offer(msg.get("sdp"), msg.get("sdpType","offer"))
-            await ws.send_json({"type": "webrtc_answer", "sdp": answer["sdp"], "sdpType": answer["type"]})
+            self._mic_ws = ws
+            async def negotiate():
+                answer = await self.webrtc.handle_offer(msg.get("sdp"), msg.get("sdpType","offer"))
+                await ws.send_json({"type": "webrtc_answer", "sdp": answer["sdp"], "sdpType": answer["type"]})
+            self._aside(ws, negotiate())
 
         elif t == "webrtc_ice":
-            if self.webrtc:
-                await self.webrtc.add_ice_candidate(msg.get("candidate", {}))
+            if self.webrtc and self._mic_mine(ws, uid):
+                self._aside(ws, self.webrtc.add_ice_candidate(msg.get("candidate", {})))
 
         elif t == "webrtc_tx_on":
             # The real "start transmitting mic audio" trigger, now that
@@ -9191,6 +9324,7 @@ class App:
             if not self._has_perm(uid, role, "ptt"):
                 await ws.send_json({"type": "toast", "msg": "⛔ Mikrofon TX niedostepny (brak uprawnien PTT)", "level": "error"})
                 return
+            self._mic_ws = ws
             if not self.audio.tx_active:
                 dev = self.cfg.get("audio", {}).get("txDevice")
                 self.audio.start_tx(device=dev)
@@ -9203,15 +9337,21 @@ class App:
             # or the TX audio device stays open "ingesting live ambient
             # microphone audio indefinitely" (see the webrtc_stop comment
             # in _CONTROL_TYPES below for the live incident this refers to).
-            if self.audio.tx_active:
-                self.audio.stop_tx()
+            # Only for the page whose microphone it is - see _mic_mine.
+            if self.audio.tx_active and self._mic_mine(ws, uid) and not self._other_tx():
+                self.audio.stop_tx(wait=False)
 
         elif t == "webrtc_stop":
             # Full teardown of the warm connection itself (lock released,
             # logout, tab close) - NOT sent per PTT press anymore.
+            for _job in self._rtc_jobs.pop(ws, []):
+                _job.cancel()
+            if not self._mic_mine(ws, uid):
+                return
+            self._mic_ws = None
             if self.webrtc:
                 await self.webrtc.close()
-            if self.audio.tx_active:
+            if self.audio.tx_active and not self._other_tx():
                 self.audio.stop_tx()
 
         elif t == "tx_audio_timing":
@@ -9261,9 +9401,11 @@ class App:
                     self._log_rx_webrtc_listeners()
             sender = WebRTCAudioSender(self.audio, on_failed=_on_sender_failed)
             self._webrtc_rx_senders[ws] = sender
-            offer = await sender.create_offer()
-            await ws.send_json({"type": "webrtc_rx_offer", "sdp": offer["sdp"], "sdpType": offer["type"]})
-            self._log_rx_webrtc_listeners()
+            async def offer_audio():
+                offer = await sender.create_offer()
+                await ws.send_json({"type": "webrtc_rx_offer", "sdp": offer["sdp"], "sdpType": offer["type"]})
+                self._log_rx_webrtc_listeners()
+            self._aside(sender, offer_audio())
 
         elif t == "webrtc_rx_answer":
             sender = self._webrtc_rx_senders.get(ws)
@@ -9341,6 +9483,13 @@ class App:
                     # Transmit one CQ (via the shared path - respects window/PTT/lock)
                     await self._ft8_tx_sequence("CQ", call_de, report, False)
                     _consecutive_errors = 0  # success - reset the counter
+                    # Refused for a reason that will not go away by itself
+                    # (the operator has been told): do not ask again and again.
+                    _holder = self.radio_lock["user_id"]
+                    if (not self._is_band_allowed() or (await self._is_split_cross_band())[0]
+                            or (_holder and self._autoqso_uid and _holder != self._autoqso_uid)):
+                        print("[cq] not allowed here - stopping CQ calling")
+                        break
                     # _ft8_tx_sequence ends near the end of the period.
                     # Check whether we're still calling (a stop/reply may
                     # have arrived in the meantime).
@@ -9375,8 +9524,12 @@ class App:
         except Exception as e:
             print(f"[cq] CQ loop error: {e}")
         finally:
-            self._cq_calling = False
-            self._auto_cq_text = None
+            # A stopped loop ends only with its period; a new CQ may already run
+            if self._cq_task is None or self._cq_task is asyncio.current_task():
+                if self._cq_task is not None:
+                    self._cq_calling = False
+                    self._auto_cq_text = None
+                self._cq_task = None
 
     def _stop_cq_calling(self):
         """Stop periodic CQ calling (user stop / reply / timer).
@@ -9423,51 +9576,35 @@ class App:
                 "new_dial_hz": new_dial_hz, "new_audio_hz": new_audio_hz,
                 "restore_dial_hz": dial_hz}
 
-    async def _apply_fake_split_before_tx(self):
-        """If Fake Split is enabled, shifts the VFO BEFORE transmitting and
-        swaps self._ft8_tx_freq_hz for a safe offset (~1500Hz) for the
-        duration of THIS transmission — called once, right at the start of
-        _ft8_tx_sequence_inner, BEFORE checking the PCM cache
-        (self._pre_pcm_cache), which is cleared when a split is needed: the
-        pre-generated PCM (see _send_auto_tx) was computed for the OLD
-        audio offset before the VFO shift — using it now would send audio
-        inconsistent with the new VFO position and break the on-air
-        frequency invariant. The state to restore is kept in
-        self._fake_split_state (None if there's nothing to restore —
-        _restore_fake_split_after_tx() is then a safe no-op)."""
-        self._fake_split_state = None
+    def _fake_split_plan(self):
+        """The shift this transmission needs (see _compute_fake_split), or None."""
         if not self._fake_split_enabled:
+            return None
+        split = self._compute_fake_split(self.rig.freq, self._ft8_tx_freq_hz)
+        return split if split["split_needed"] else None
+
+    async def _apply_fake_split_before_tx(self, split: dict) -> bool:
+        """Moves the VFO by the planned shift. Called a moment before PTT, so
+        that the whole receive window is heard on the right frequency; the
+        audio was generated for the shifted VFO. False: the radio refused,
+        and nothing may be sent."""
+        dial = int(self.rig.freq)
+        new = int(dial + split["new_dial_hz"] - split["restore_dial_hz"])
+        self._fake_split_state = {"dial_hz": dial}
+        try:
+            if not self.rig.sim and await self.rig.set_freq(new) is False:
+                raise IOError(new)
+        except Exception as e:
+            print(f"[ft8] Fake Split set_freq error: {e!r}")
             return False
-        original_audio_hz = self._ft8_tx_freq_hz
-        split = self._compute_fake_split(self.rig.freq, original_audio_hz)
-        if not split["split_needed"]:
-            return False
-        self._fake_split_state = {"dial_hz": split["restore_dial_hz"],
-                                   "audio_hz": original_audio_hz}
-        self.rig.freq = split["new_dial_hz"]
-        if not self.rig.sim:
-            try:
-                await self.rig.set_freq(split["new_dial_hz"])
-            except Exception as e:
-                print(f"[ft8] Fake Split set_freq error: {e!r}")
-                self._fake_split_state = None
-                return False
-        self._ft8_tx_freq_hz = split["new_audio_hz"]
-        self._pre_pcm_cache = None  # invalidate — computed for the old audio offset
-        print(f"[ft8] Fake Split: VFO {split['restore_dial_hz']:.0f} -> "
-              f"{split['new_dial_hz']:.0f}Hz, audio -> {split['new_audio_hz']:.0f}Hz "
-              f"(on-air unchanged: {split['on_air_hz']:.0f}Hz)")
-        await self.hub.broadcast({"type": "freq", "freq": int(split["new_dial_hz"])})
-        await self.hub.broadcast({"type": "ft8_tx_freq", "freqHz": self._ft8_tx_freq_hz,
-                                   "frozen": self._ft8_tx_frozen})
+        self.rig.freq = new
+        print(f"[ft8] Fake Split: VFO {dial} -> {new}Hz, audio -> {split['new_audio_hz']:.0f}Hz")
+        await self.hub.broadcast({"type": "freq", "freq": new})
         return True
 
     async def _restore_fake_split_after_tx(self):
-        """Restores the VFO and TX audio offset to the state before
-        _apply_fake_split_before_tx(). A safe no-op when a split wasn't
-        applied for the current transmission (self._fake_split_state is
-        None) — called unconditionally in finally: after every TX, so it
-        must tolerate being called when there's nothing to restore."""
+        """Puts the VFO back; does nothing when it was not moved. Called
+        unconditionally in the finally: after every TX."""
         state = self._fake_split_state
         if not state:
             return
@@ -9478,12 +9615,8 @@ class App:
                 await self.rig.set_freq(state["dial_hz"])
             except Exception as e:
                 print(f"[ft8] Fake Split restore set_freq error: {e!r}")
-        self._ft8_tx_freq_hz = state["audio_hz"]
-        print(f"[ft8] Fake Split: VFO restored -> {state['dial_hz']:.0f}Hz, "
-              f"audio -> {state['audio_hz']:.0f}Hz")
-        await self.hub.broadcast({"type": "freq", "freq": int(state["dial_hz"])})
-        await self.hub.broadcast({"type": "ft8_tx_freq", "freqHz": self._ft8_tx_freq_hz,
-                                   "frozen": self._ft8_tx_frozen})
+        print(f"[ft8] Fake Split: VFO restored -> {state['dial_hz']}Hz")
+        await self.hub.broadcast({"type": "freq", "freq": state["dial_hz"]})
 
     async def _ft8_tx_sequence(self, call_to: str, call_de: str, report: str, r_flag: bool = False, auto_respond: bool = False, tx_seq: int = None, period: int = None):
         """
@@ -9497,8 +9630,12 @@ class App:
         _ft8_tx_sequence_inner waits for the next 15s window anyway, so in
         the end nothing is lost, it just possibly shifts by one cycle).
         """
-        async with self._ft8_tx_lock:
-            await self._ft8_tx_sequence_inner(call_to, call_de, report, r_flag, auto_respond=auto_respond, tx_seq=tx_seq, period=period)
+        try:
+            async with self._ft8_tx_lock:
+                await self._ft8_tx_sequence_inner(call_to, call_de, report, r_flag, auto_respond=auto_respond, tx_seq=tx_seq, period=period)
+        finally:
+            if tx_seq is not None and tx_seq == self._final_tx_seq:
+                self._final_tx_seq = None
 
     async def _ft8_tx_sequence_inner(self, call_to: str, call_de: str, report: str, r_flag: bool = False, auto_respond: bool = False, tx_seq: int = None, period: int = None):
         """
@@ -9542,7 +9679,7 @@ class App:
                 "msg": f"⛔ FT8/FT4 TX zablokowany — split cross-band ({band_a} RX / {band_b} TX). Wylacz split.",
                 "level": "error"})
             return
-        band_checked = self._get_band_for_freq(int(self.rig.freq))
+        band_checked = self._auto_band[0] if self._auto_band else self._get_band_for_freq(int(self.rig.freq))
         # Don't clear the abort flag if periodic CQ was just stopped
         # (stop/timer) — otherwise this transmission would ignore the stop
         # request and keep transmitting.
@@ -9595,15 +9732,15 @@ class App:
                 report = report[:4]
                 print(f"[ft8] Grid truncated to 4 characters: {report}")
             import time as _tx_time
-            # Fake Split BEFORE checking the PCM cache — if it shifts the
-            # VFO and changes the audio offset, it clears _pre_pcm_cache
-            # (see the docstring), so it must happen before we read the cache below.
-            await self._apply_fake_split_before_tx()
+            # Fake Split: the audio is made for the shifted VFO, the VFO itself
+            # moves only a moment before PTT (below).
+            split = self._fake_split_plan()
+            audio_hz = split["new_audio_hz"] if split else self._ft8_tx_freq_hz
             # Use the pre-generated PCM if it matches (call_to/call_de/report)
             cache = self._pre_pcm_cache
             if (cache and cache[0] == call_to and cache[1] == call_de and
                     cache[2] == report and
-                    cache[6:] == (r_flag, self._ft8_tx_freq_hz, is_ft4)):
+                    cache[6:] == (r_flag, audio_hz, is_ft4)):
                 # cache: (call_to, call_de, report, pcm, dur, ldpc_valid, r_flag, freq, is_ft4)
                 pcm_bytes = cache[3]
                 duration = cache[4]
@@ -9614,11 +9751,11 @@ class App:
             elif is_ft4:
                 pcm_bytes, debug, duration = await asyncio.get_running_loop().run_in_executor(
                     None, lambda: ft4_encoder.generate_tx_pcm48k_ft4(
-                        call_to, call_de, report, r_flag, base_freq_hz=self._ft8_tx_freq_hz))
+                        call_to, call_de, report, r_flag, base_freq_hz=audio_hz))
             else:
                 pcm_bytes, debug, duration = await asyncio.get_running_loop().run_in_executor(
                     None, lambda: ft8_encoder.generate_tx_pcm48k(
-                        call_to, call_de, report, r_flag, base_freq_hz=self._ft8_tx_freq_hz))
+                        call_to, call_de, report, r_flag, base_freq_hz=audio_hz))
             # BUILD VERSION MARKER - confirms which code version is in the
             # EXE. CHANGED on every significant fix. If you see an OLD
             # marker after rebuilding the EXE = PyInstaller packaged the wrong webapp.py.
@@ -9710,6 +9847,14 @@ class App:
             target_time = _time.time() + wait_s
             while True:
                 remaining = target_time - _time.time()
+                if (split and not self._fake_split_state and remaining <= 0.25 and not self.rig.ptt
+                        and not self._ft8_tx_abort and (tx_seq is None or tx_seq == self._autoqso_tx_seq)):
+                    if not await self._apply_fake_split_before_tx(split):
+                        self._cq_calling = False        # the CQ loop would ask again and again
+                        await self.hub.broadcast({"type": "toast", "level": "error",
+                                                  "msg": "⚠ Radio nie przyjęło zmiany: Fake Split"})
+                        return
+                    continue
                 if remaining <= 0:
                     break
                 if self._ft8_tx_abort:
@@ -9778,6 +9923,17 @@ class App:
                                           "msg": "Pasmo zmienione — nadawanie FT8/FT4 odwołane"})
                 return
 
+            # Somebody is speaking or sending CW: this message waits for its turn
+            if self.rig.ptt:
+                print(f"[ft8] '{display_text}' skipped: already transmitting")
+                if _tx_time.time() - getattr(self, "_ft8_busy_toast_at", 0) > 10:
+                    self._ft8_busy_toast_at = _tx_time.time()
+                    await self.hub.broadcast({"type": "toast", "level": "warn",
+                                              "msg": "Trwa nadawanie — komunikat FT8/FT4 pominięty"})
+                return
+
+            if split and not self._fake_split_state:
+                return      # the audio is meant for the shifted VFO only
             import time as _ttt
             _t0 = _ttt.time()
             _pos = _t0 % (ft4_encoder.FT4_SLOT_TIME if is_ft4 else 15.0)
@@ -9811,7 +9967,7 @@ class App:
             })
             self._all_log.write(
                 self.radio_lock.get("user_id"), False, self.rig.freq,
-                self._ft8_decode_mode, 0, 0.0, int(self._ft8_tx_freq_hz),
+                self._ft8_decode_mode, 0, 0.0, int(audio_hz),
                 display_text, "", _t0)
 
             # TX DIAGNOSTICS: check audio state before sending
@@ -9938,6 +10094,10 @@ class App:
             # followed a correspondent even though QSO automation (which
             # already used my_call) completed normally.
             if parsed is None or parsed.get("call_to") != self._qso_engine.my_call:
+                return
+            # During a contact only the partner moves them, not another caller
+            if (self._qso_engine.is_active() and qso_engine.base_call(parsed.get("call_de") or "")
+                    != qso_engine.base_call(self._qso_engine.partner_call or "")):
                 return
             new_freq = float(m.get("freq_hz", m.get("deltaFreq", self._ft8_rx_freq_hz)))
 
@@ -10205,6 +10365,8 @@ class App:
 
             if result.get("action") == "new_caller":
                 call_de = result["call_de"]
+                if qso_engine.base_call(call_de) in self._auto_skip:
+                    return
                 # Rather than starting the QSO immediately on
                 # the first 'new_caller' seen, collect candidates for a
                 # short window and let _decide_best_caller choose.
@@ -10253,7 +10415,10 @@ class App:
                 return
 
             if result.get("action") == "reply":
-                await self._dispatch_auto_reply(result, m, tx_seq=self._reserve_tx_seq())
+                _seq = self._reserve_tx_seq()
+                if result.get("qso_complete"):
+                    self._final_tx_seq = _seq
+                await self._dispatch_auto_reply(result, m, tx_seq=_seq)
 
                 if result.get("qso_complete"):
                     await self._log_completed_auto_qso(m)
@@ -10399,18 +10564,20 @@ class App:
                     await self._toast_user(_uid, f"⚠ Nie udało się zapisać QSO z {_new['call']} do bazy — "
                                                  f"zachowane w pliku, serwer dopisze je do logu", "error")
                     raise
-                print(f"[autoqso] QSO SAVED to log: "
-                      f"{self._qso_engine.partner_call} {_band} "
-                      f"{self._ft8_decode_mode}")
-                await self.hub.broadcast({"type": "qso_logged",
-                                           "qso": _saved})
+                _again = _saved.get("duplicate")
+                if not _again:
+                    print(f"[autoqso] QSO SAVED to log: "
+                          f"{self._qso_engine.partner_call} {_band} "
+                          f"{self._ft8_decode_mode}")
+                    await self._send_user(_uid, {"type": "qso_logged", "qso": _saved})
                 # FIX: push to CloudLog. Manual "+ LOG QSO"
                 # (POST /api/qsolog, ~line 3864) has always done
                 # this, but this auto-save path (the automation
                 # writing the QSO itself on "73") never did —
                 # QSOs made via auto-answer never reached
                 # CloudLog, only ones added by hand.
-                self._upload_qso(_uid, _saved)
+                if not _again:
+                    self._upload_qso(_uid, _saved)
             else:
                 print("[autoqso] WARNING: no operator uid - "
                       "QSO NOT auto-saved", flush=True)
@@ -10455,6 +10622,16 @@ class App:
         _win = ft4_encoder.FT4_SLOT_TIME if self._ft8_decode_mode == "FT4" else 15.0
         while self._ft8_early_open and _win * 0.6 < time.time() % _win < _win - 0.4:
             await asyncio.sleep(0.05)
+        # The message closing the previous contact is still waiting for our
+        # window or on the air. A reply scheduled now would replace it and that
+        # station would never get its RR73. If something else replaces it (STOP
+        # TX, change of band, a station chosen by hand), nobody is answered here.
+        _seq, _until = self._autoqso_tx_seq, time.time() + 4 * _win
+        while self._final_tx_seq == _seq == self._autoqso_tx_seq and time.time() < _until:
+            await asyncio.sleep(0.05)
+        if self._autoqso_tx_seq != _seq or not (self._auto_seq_enabled and self._ft8_operator_present):
+            self._cq_candidates = {}
+            return
         candidates = list(self._cq_candidates.values())
         self._cq_candidates = {}
         if not candidates:
@@ -10484,11 +10661,15 @@ class App:
             print(f"[cq] {call_de} replied to CQ - stopping CQ, starting QSO")
             self._stop_cq_calling()
         print(f"[autoqso] Auto-starting QSO with {call_de} (idle)")
+        self._auto_band = (self._get_band_for_freq(int(self.rig.freq or 0)),)
         self._qso_engine.grid_exchange = self._grid_contest(self._autoqso_uid)
         start_result = self._qso_engine.start_qso(call_de, initial_decode=parsed)
         if start_result and start_result.get("action") == "reply":
-            await self._dispatch_auto_reply(start_result, m,
-                                             tx_seq=self._reserve_tx_seq())
+            _seq = self._reserve_tx_seq()
+            await self._process_tx_freeze_rx_follow(m)      # several callers: back to the chosen one
+            if start_result.get("qso_complete"):
+                self._final_tx_seq = _seq
+            await self._dispatch_auto_reply(start_result, m, tx_seq=_seq)
             if start_result.get("qso_complete"):
                 # FIX: a QSO can complete on its VERY FIRST exchange right
                 # here - e.g. our own silence give-up timer (MAX_REPORT_REPEATS
@@ -10677,10 +10858,11 @@ class App:
         # went out and silently dropped it - skipping the acknowledgment
         # the partner was waiting for.
         tx_key = (action['call_to'], action.get('report_or_grid'), action.get('r_flag', False))
-        if tx_key == self._last_auto_tx_key and self._ft8_tx_lock.locked():
+        # Only while it is on the air: the same message still waiting for our
+        # window has just lost its number to this one, so this one must go.
+        if self._ft8_on_air == tx_key:
             print(f"[autoqso] Duplicate TX {tx_key} — ignoring")
             return
-        self._last_auto_tx_key = tx_key
 
         # Remember EXACTLY what we sent and when - _process_auto_qso uses
         # this for a possible retransmit (should_retransmit), if the
@@ -10704,7 +10886,8 @@ class App:
         ct, cd, rg, rf = (action["call_to"], action["call_de"],
                           action["report_or_grid"], action.get("r_flag", False))
         is_ft4 = (self._ft8_decode_mode == "FT4")
-        freq_hz = self._ft8_tx_freq_hz
+        _split = self._fake_split_plan()
+        freq_hz = _split["new_audio_hz"] if _split else self._ft8_tx_freq_hz
         try:
             import time as _pt
             _t = _pt.time()
@@ -10814,7 +10997,7 @@ class App:
                     self._ft8_early_open = False
                     # The whole window is known now: time to see whether the
                     # partner stayed silent (early decodes do not decide that).
-                    if msg.get("n_results") and self._auto_seq_enabled and self._ft8_operator_present:
+                    if self._auto_seq_enabled and self._ft8_operator_present:
                         await self._check_retry_or_giveup()
                     continue
 
@@ -11030,17 +11213,14 @@ class App:
             if vfo_name:
                 if vfo_name != getattr(self.rig, "vfo", "VFOA") and await self._vfo_guard(ws, swap=True):
                     return
-                self.rig.vfo = vfo_name  # state also in sim
-                if not self.rig.sim and hasattr(self.rig, "set_vfo"):
-                    try:
-                        await self.rig.set_vfo(vfo_name)
-                    except Exception as e:
-                        print(f"[rig] set_vfo error: {e}")
+                if self.rig.sim:
+                    self.rig.vfo = vfo_name
+                else:
+                    await self._rig_set(ws, self.rig.set_vfo(vfo_name), vfo_name)
                 # Broadcast the vfo STATE to all clients — A/B buttons are
                 # highlighted based on the radio's state, not the local
                 # click (a new user after login sees which VFO is active).
-                await self.hub.broadcast({"type": "vfo", "vfo": vfo_name})
-                await self.hub.broadcast({"type": "rig_action_ack", "id": action_id, "ok": True})
+                await self.hub.broadcast({"type": "vfo", "vfo": self.rig.vfo})
 
         elif action_id == "power_toggle":
             value = bool(msg.get("value", True))
@@ -11059,8 +11239,6 @@ class App:
                     if not value:
                         # Radio turned off — reset the waterfall for everyone
                         await self.hub.broadcast({"type": "scope_reset"})
-                    await self.hub.broadcast({"type": "rig_action_ack", "id": action_id,
-                                               "value": value, "ok": True})
                     if value:
                         # The radio needs time after waking up before CI-V
                         # starts responding. We wait and VERIFY it's
@@ -11074,19 +11252,14 @@ class App:
                     # buttons return to the correct position
                     await self.hub.broadcast({"type": "power_state",
                                                "value": self._rig_power_on})
-                except Exception as e:
-                    print(f"[rig] set_power error: {e}", flush=True)
 
         elif action_id.startswith("func_"):
             func_name = action_id[len("func_"):].upper()
             value = bool(msg.get("value", True))
             if not self.rig.sim and hasattr(self.rig, "set_func"):
-                try:
-                    await self.rig.set_func(func_name, value)
-                    await self.hub.broadcast({"type": "rig_action_ack", "id": action_id,
-                                               "value": value, "ok": True})
-                except Exception as e:
-                    print(f"[rig] set_func error: {e}")
+                await self._rig_set(ws, self.rig.set_func(func_name, value), func_name)
+                await self.hub.broadcast({"type": "func_state", "id": action_id,
+                                           "value": bool(self.rig.func_values.get(func_name))})
 
     async def _handle_rig_slider(self, msg: dict, ws, role: str):
         """
@@ -11113,7 +11286,8 @@ class App:
 
         if not self.rig.sim:
             try:
-                await self.rig.set_level(param, value)
+                if await self.rig.set_level(param, value) is False:
+                    raise IOError(param)
             except Exception as e:
                 print(f"[rig] set_level({param}) error: {e}")
                 # FIX: this used to broadcast rig_slider_ack unconditionally
@@ -11128,6 +11302,9 @@ class App:
                 # everyone else about the new value.
                 await ws.send_json({"type": "toast",
                                      "msg": f"⚠ Nie udało się ustawić {param}", "level": "error"})
+                if param in self.rig.level_values:
+                    await ws.send_json({"type": "level_value", "id": slider_id,
+                                         "value": self.rig.level_values[param]})
                 return
 
         # Diagnostic — print exactly who
@@ -11146,7 +11323,7 @@ class App:
             pass
 
         await self.hub.broadcast({"type": "rig_slider_ack", "id": slider_id,
-                                   "value": value}, skip=ws)
+                                   "value": value})
 
     # ── HTTP handler (aiohttp) ─────────────────────────────────────────────────
     async def http_handler(self, request: web.Request) -> web.Response:

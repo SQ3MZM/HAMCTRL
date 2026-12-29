@@ -190,6 +190,7 @@ const RadioFunctions = (() => {
         _funcBtnEls[a.id] = btn;
         return btn;
       }
+      btn.classList.toggle('active', !!a.on);
       btn.onclick = () => {
         const state = !btn.classList.contains('active');
         btn.classList.toggle('active', state);
@@ -237,6 +238,10 @@ const RadioFunctions = (() => {
         wpmInput.min = keyspd.min; wpmInput.max = keyspd.max; wpmInput.step = 1;
         wpmInput.value = Math.round(initial);
         wpmVal.textContent = wpmInput.value;
+        if (!wpmInput.dataset.watched) {
+          wpmInput.dataset.watched = '1';
+          wpmInput.addEventListener('input', () => { wpmInput._touched = Date.now(); });
+        }
         _sliderEls['level_keyspd'] = {
           input: wpmInput, val: wpmVal, isFloat01: false,
           min: keyspd.min, max: keyspd.max,
@@ -303,6 +308,7 @@ const RadioFunctions = (() => {
         _pendingTimer = null;
       };
       input.oninput = () => {
+        input._touched = Date.now();
         val.textContent = disp?.display ? disp.display(Number(input.value)) : input.value;
         const dt = Date.now() - _lastSend;
         if (dt >= 100) {
@@ -393,6 +399,11 @@ const RadioFunctions = (() => {
     const el = _sliderEls[msg.id];
     if (!el) return;
     const { input, val, isFloat01, min, max, display: fmt } = el;
+    // Not while the slider is being moved here: the newest value is shown
+    // once it has been left alone for a moment.
+    clearTimeout(el.later);
+    const busy = 800 - (Date.now() - (input._touched || 0));
+    if (busy > 0) { el.later = setTimeout(() => handleLevelValue(msg), busy); return; }
     let pct;
     if (isFloat01) {
       pct = Math.round(((msg.value - min) / (max - min)) * 100);
@@ -406,6 +417,9 @@ const RadioFunctions = (() => {
   // Updates a function toggle button's visual state (e.g. after auto
   // BK-IN on entering CW, WS 'func_state': {id:'func_bkin', value:true}).
   function handleFuncState(msg) {
+    const act = _actions.find(a => a.id === msg.id);
+    if (act) act.on = !!msg.value;
+    if (msg.id === 'func_mon') return;           // the page's own monitor
     const btn = _funcBtnEls[msg.id];
     if (btn) btn.classList.toggle('active', !!msg.value);
   }
@@ -413,6 +427,12 @@ const RadioFunctions = (() => {
   // Updates the visual state for legacy types: preamp, attenuator, tuner.
   // Maps to the dynamic ids: func_preamp, func_attenuator, func_tuner.
   function handleLegacyFunc(type, msg) {
+    const list = document.getElementById({ preamp: 'preamp-select', attenuator: 'att-select' }[type]);
+    if (list) list.value = String(Number(msg.value));
+    if (type === 'tuner') {
+      window.AppState.tuner = !!msg.value;
+      document.getElementById('tuner-btn')?.classList.toggle('active', !!msg.value);
+    }
     // preamp: value 0=OFF, 1=P1, 2=P2 — treat > 0 as active
     const isActive = typeof msg.value === 'boolean' ? msg.value : (msg.value > 0);
     const idMap = {
@@ -457,15 +477,18 @@ const RadioFunctions = (() => {
   // vfo/split broadcasts, and after building the buttons (renderActions).
   function syncStates(st) {
     st = st || {};
-    const vfo = st.vfo || (window.S && window.S.vfo) || 'VFOA';
+    const A = window.AppState;
+    if (st.vfo) A.vfo = st.vfo;
+    if (st.split !== undefined) A.split = !!st.split;
+    for (const k of ['preamp', 'attenuator', 'tuner']) if (st[k] !== undefined) handleLegacyFunc(k, { value: st[k] });
+    const vfo = A.vfo || 'VFOA';
     // VFO A/B buttons (data-action-id = vfo_a / vfo_b)
     document.querySelectorAll('.rf-btn[data-action-id="vfo_a"]').forEach(b =>
       b.classList.toggle('active', vfo === 'VFOA'));
     document.querySelectorAll('.rf-btn[data-action-id="vfo_b"]').forEach(b =>
       b.classList.toggle('active', vfo === 'VFOB'));
     // Split — if a func button exists with an id containing 'split'
-    const split = (st.split !== undefined) ? !!st.split
-                : !!(window.S && window.S.split);
+    const split = !!A.split;
     for (const id in _funcBtnEls) {
       if (id.toLowerCase().includes('split')) {
         _funcBtnEls[id].classList.toggle('active', split);
@@ -478,6 +501,9 @@ const RadioFunctions = (() => {
   return { refresh, renderActions, renderSliders, handleWsMessage, handleLevelValue,
            handleFuncState, handleLegacyFunc, handlePowerState, syncStates };
 })();
+
+// ws.js and mobile.js reach the module through window
+window.RadioFunctions = RadioFunctions;
 
 document.addEventListener('DOMContentLoaded', () => {
   setTimeout(() => RadioFunctions.refresh(), 600);

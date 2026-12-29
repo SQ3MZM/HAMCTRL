@@ -3,9 +3,10 @@
 rotator.py — rotor control over a serial port (pyserial), two protocols:
   - Alfaspid RAK/RAS (SPID) — models "901"/"902"
   - Yaesu GS-232A — models "601"/"603" (see docstring in Rotator._yaesu_*)
-Automatic fallback to simulation when no COM port is available (e.g. Replit).
+Model "1" (Dummy) is a simulated rotor; a real one that does not answer is
+shown as disconnected and refuses to move.
 """
-import re, sys, time, threading
+import math, re, sys, time, threading
 
 try:
     import serial
@@ -15,6 +16,13 @@ except ImportError:
     print("[warn] pyserial missing — pip install pyserial")
 
 YAESU_MODELS = {"601", "603"}  # GS-232A / GS-232B (dropdown in admin.js)
+DUMMY_MODEL = "1"
+
+
+def _angle(a: float, b: float) -> float:
+    """Distance between two azimuths, 0-180 (359 and 1 are 2 degrees apart)."""
+    d = abs(a - b) % 360
+    return min(d, 360 - d)
 
 
 class Rotator:
@@ -40,6 +48,10 @@ class Rotator:
     connect()) until confirmed.
     """
 
+    STALL_S   = 4.0      # no movement for this long: send the command again
+    MAX_TRIES = 6
+    RETRY_S   = 60.0     # reconnecting to a controller that doesn't answer
+
     STATUS_PKT = bytes([0x57, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x1F, 0x20])  # SPID
 
     def __init__(self, cfg: dict, broadcast_fn=None):
@@ -58,7 +70,12 @@ class Rotator:
         self.sim        = False
         self._ser       = None
         self._lock      = threading.Lock()
-        self._stop_ev   = threading.Event()
+        self._stop_ev   = threading.Event()   # of the current move, new for each one
+        self._hurry     = threading.Event()   # STOP is waiting for the port
+        self._closed    = False
+        self.last_err   = ""
+        self._misses    = 0                   # unanswered polls in a row
+        self._retry_at  = 0.0
         self._broadcast = broadcast_fn
 
     def bcast(self):
@@ -150,8 +167,11 @@ class Rotator:
         return self._yaesu_status_pkt() if self.protocol == "yaesu" else self.STATUS_PKT
 
     # ── Serial I/O ────────────────────────────────────────────────────────────
-    def _write(self, pkt: bytes) -> bool:
+    def _write(self, pkt: bytes, ev=None) -> bool:
+        """`ev`: skip the write if that move has been cancelled meanwhile."""
         with self._lock:
+            if ev is not None and ev.is_set():
+                return False
             try:
                 if self._ser and self._ser.is_open:
                     self._ser.write(pkt)
@@ -173,7 +193,7 @@ class Rotator:
                 self._ser.write(self._status_pkt())
                 buf      = bytearray()
                 deadline = time.monotonic() + timeout
-                while time.monotonic() < deadline:
+                while time.monotonic() < deadline and not self._hurry.is_set():
                     n = self._ser.in_waiting
                     if n:
                         buf.extend(self._ser.read(n))
@@ -189,95 +209,97 @@ class Rotator:
 
     # ── Connect ───────────────────────────────────────────────────────────────
     def connect(self) -> bool:
-        if not HAS_SERIAL:
-            print(f"[rotator] {self.name}: pyserial unavailable -> simulation")
-            self.sim = True
-            return False
+        """Blocking (up to ~3 s) - call it in a thread."""
+        self._retry_at = time.monotonic() + self.RETRY_S
+        if self.model == DUMMY_MODEL:
+            self.sim, self.connected = True, False
+            return True
+        ser = None
         try:
+            if not HAS_SERIAL:
+                raise IOError("pyserial unavailable")
             # Windows: COM1..COM9 work as-is, COM10+ needs \\.\COMx
             p = ("\\\\.\\"+self.port
                  if sys.platform == "win32" and re.match(r"^COM[0-9]+$", self.port, re.I)
                  else self.port)
-            self._ser = serial.Serial(
+            self._ser = ser = serial.Serial(
                 port=p, baudrate=self.speed,
                 bytesize=8, parity="N", stopbits=1, timeout=0.1)
             az = self._read_pos(3.0)
             if az is None:
                 raise IOError("no response to STATUS (3s timeout)")
+            if self._closed:
+                raise IOError("closed")
             self.az        = az
+            self._misses   = 0
+            self.last_err  = ""
             self.connected = True
-            self.sim       = False
             proto_label = "Yaesu GS-232A" if self.protocol == "yaesu" else "SPID"
             print(f"[rotator] {self.name} {proto_label} @ {self.port} {self.speed}bd - az={self.az:.0f}deg")
             return True
         except Exception as e:
-            print(f"[rotator] {self.name}: {e} -> simulation")
-            if self._ser:
-                try: self._ser.close()
+            if str(e) != self.last_err:       # retried once a minute
+                print(f"[rotator] {self.name}: {e} -> not connected")
+            self.last_err  = str(e)
+            if ser:
+                try: ser.close()
                 except: pass
-                self._ser = None
-            self.sim       = True
+            self._ser      = None
             self.connected = False
             return False
 
     # ── Go To ─────────────────────────────────────────────────────────────────
-    def go_to(self, az: float):
-        self.taz = ((float(az) % 360) + 360) % 360
-        self._stop_ev.clear()
+    def go_to(self, az: float) -> bool:
+        """False: the rotor is not connected, nothing was started."""
+        az = float(az)
+        if not math.isfinite(az):
+            raise ValueError("azimuth")
+        if not (self.sim or self.connected):
+            return False
+        self._stop_ev.set()                   # ends the previous move, if any
+        self._stop_ev = ev = threading.Event()
+        self.taz = az % 360
         self.moving = True
         self.bcast()
-        if self.sim:
-            threading.Thread(target=self._sim_worker, daemon=True).start()
-        else:
-            threading.Thread(target=self._move_worker, daemon=True).start()
+        threading.Thread(target=self._sim_worker if self.sim else self._move_worker,
+                         args=(ev,), daemon=True).start()
+        return True
 
-    def _move_worker(self):
-        """RAK rotation loop: STOP → SET → poll position every 0.5s (smooth
-        readout) → repeat (max 10 steps). Instead of blindly waiting 12s, we
-        poll STATUS roughly every 0.5s during the move and broadcast the
-        position, so the UI shows the rotor turning smoothly."""
-        MAX_STEPS = 10
-        step      = 0
-        while step < MAX_STEPS and not self._stop_ev.is_set():
-            diff = abs(self.az - self.taz)
-            if diff < 2.0:
-                print(f"[rotator] {self.name} ✓ reached {self.taz:.0f}° (az={self.az:.0f}°)")
+    def _done(self, ev):
+        if self._stop_ev is ev:               # not when a newer move has started
+            self.moving = False
+            self.bcast()
+
+    def _move_worker(self, ev):
+        """STOP -> SET, then read the position every 0.5 s until the target.
+        The command is repeated only when the rotor has stood still (or has
+        not answered) for STALL_S, at most MAX_TRIES times."""
+        for step in range(1, self.MAX_TRIES + 1):
+            if ev.is_set() or _angle(self.az, self.taz) < 2.0:
                 break
-            step += 1
-            print(f"[rotator] {self.name} step {step}/{MAX_STEPS}: "
-                  f"az={self.az:.0f}° → target={self.taz:.0f}° (Δ={diff:.0f}°)")
-            self._write(self._stop_pkt())
-            if self._stop_ev.wait(0.5): break
-            self._write(self._set_pkt(self.taz))
-            # Instead of a blind wait(12s): poll position every 0.5s for up
-            # to 12s, broadcasting after every successful read for smooth UI motion.
-            poll_deadline = time.monotonic() + 12.0
-            last_az = self.az
-            stable_count = 0
-            while time.monotonic() < poll_deadline and not self._stop_ev.is_set():
-                if self._stop_ev.wait(0.5): break
+            print(f"[rotator] {self.name} try {step}/{self.MAX_TRIES}: "
+                  f"az={self.az:.0f}° → target={self.taz:.0f}°")
+            self._write(self._stop_pkt(), ev)
+            if ev.wait(0.5): break
+            self._write(self._set_pkt(self.taz), ev)
+            seen, seen_at = self.az, time.monotonic()
+            while time.monotonic() - seen_at < self.STALL_S and not ev.wait(0.5):
                 pos = self._read_pos(1.0)
-                if pos is not None:
-                    self.az = pos
-                    self.bcast()
-                    # If the position stops changing (rotor arrived/stalled)
-                    # for 3 consecutive reads (~1.5s) — stop waiting.
-                    if abs(pos - last_az) < 1.0:
-                        stable_count += 1
-                        if stable_count >= 3:
-                            break
-                    else:
-                        stable_count = 0
-                    last_az = pos
-                    # Target reached — done.
-                    if abs(pos - self.taz) < 2.0:
-                        break
-        self.moving = False
-        self.bcast()
+                if pos is None or ev.is_set():
+                    continue
+                self.az = pos
+                self.bcast()
+                if _angle(pos, seen) >= 1.0:
+                    seen, seen_at = pos, time.monotonic()
+                if _angle(pos, self.taz) < 2.0:
+                    break
+        if not ev.is_set():
+            print(f"[rotator] {self.name} az={self.az:.0f}° (target {self.taz:.0f}°)")
+        self._done(ev)
 
-    def _sim_worker(self):
+    def _sim_worker(self, ev):
         """Motion simulation ~3°/s, updated every 100ms for smoothness."""
-        while self.moving and not self._stop_ev.is_set():
+        while not ev.is_set():
             diff = self.taz - self.az
             if abs(diff) < 0.5:
                 self.az = self.taz
@@ -285,9 +307,8 @@ class Rotator:
             # 3°/s at a 0.1s update interval = 0.3° per step
             self.az += 3.0 * (1 if diff > 0 else -1) * 0.1
             self.bcast()
-            time.sleep(0.1)
-        self.moving = False
-        self.bcast()
+            ev.wait(0.1)
+        self._done(ev)
 
     def stop(self) -> bool:
         """Returns True if the stop command was actually written to the
@@ -305,10 +326,14 @@ class Rotator:
         self.moving = False
         ok = True
         if not self.sim:
-            ok = self._write(self._stop_pkt())
-            if not ok:
-                print(f"[rotator] {self.name} STOP write FAILED, retrying once")
+            self._hurry.set()       # a position read gives up the port at once
+            try:
                 ok = self._write(self._stop_pkt())
+                if not ok:
+                    print(f"[rotator] {self.name} STOP write FAILED, retrying once")
+                    ok = self._write(self._stop_pkt())
+            finally:
+                self._hurry.clear()
         self.bcast()
         if ok:
             print(f"[rotator] {self.name} STOP az={self.az:.0f}°")
@@ -317,17 +342,32 @@ class Rotator:
                      f"rotor may still be turning despite UI showing stopped")
         return ok
 
-    def poll_pos(self) -> bool:
-        """Read position while the rotor is stationary. True if it changed."""
-        if self.moving or self.sim:
-            return False
-        pos = self._read_pos(2.0)
-        if pos is not None and abs(pos - self.az) > 0.3:
-            self.az = pos
-            return True
-        return False
+    def poll(self):
+        """Called every 2 s while the rotor stands still (blocking): reads the
+        position; a silent controller is closed and retried every RETRY_S."""
+        if self.sim or self.moving or self._closed:
+            return
+        if not self.connected:
+            if time.monotonic() >= self._retry_at:
+                self.connect()
+            return
+        pos = self._read_pos(1.5)
+        if pos is not None:
+            self.az, self._misses = pos, 0
+        elif not (self.moving or self._hurry.is_set()):
+            self._misses += 1
+            if self._misses >= 5:
+                print(f"[rotator] {self.name}: controller does not answer -> not connected")
+                self.last_err  = "no answer"
+                self.connected = False
+                self._retry_at = time.monotonic() + self.RETRY_S
+                ser, self._ser = self._ser, None
+                if ser:
+                    try: ser.close()
+                    except: pass
 
     def close(self):
+        self._closed = True
         self._stop_ev.set()
         if self._ser:
             try: self._ser.close()

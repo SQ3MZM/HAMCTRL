@@ -134,15 +134,13 @@ function loadTheme() {
 function _canControlRadio() {
   const lock  = window.AppState?.radio_lock;
   const myUid = String(window.AppState?.my_uid || window.CurrentUser?.id || '');
-  const role  = window.CurrentUser?.role;
-  if (role === 'admin') return true;
   if (!lock?.locked) return false;
   return String(lock.user_id) === myUid;
 }
 
 // Grays out all radio controls when the user doesn't hold the TRX. The
 // user sees everything (freq, waterfall, S-meter) but can't click or send
-// commands. The admin's UI stays fully enabled.
+// commands. The same for an admin.
 function applyRadioLockUI() {
   const canControl = _canControlRadio();
   const page = document.getElementById('page-radio');
@@ -182,6 +180,7 @@ function refreshFilterSelect() {
       sel.dataset.kind = 'slots';
       if (lbl) { lbl.setAttribute('data-i18n', 'radio_filter_lbl'); lbl.textContent = I18n.t('radio_filter_lbl'); }
     }
+    if (S.filterNum) sel.value = String(S.filterNum);
     return;
   }
   const widths = (ui.widths || {})[_modeFamily(S.mode)] || [];
@@ -523,12 +522,14 @@ async function playLastTx(btn) {
 // in ws.js) and unkey the radio.
 function _releasePTT() {
   if (S.ptt) return;   // pressed again meanwhile
+  // The radio first: the server handles these in turn, and what is still on
+  // its way to the sound card is played out before the carrier drops.
+  WS.send({ type: 'ptt', ptt: false });
   if (_pttOwnsMic) {
     _pttOwnsMic = false;
     window.WS?.stopTX?.();
     _syncTxMicBtn(false);
   }
-  WS.send({ type: 'ptt', ptt: false });
 }
 
 // Keeps the manual "Nadawanie TX - mikrofon" button (RADIO tab) in sync
@@ -732,13 +733,14 @@ function toggleSplit() {
 // use prompt() with a single text field.
 let _textPromptResolve = null;
 
-function textPrompt(title, defaultValue) {
+function textPrompt(title, defaultValue, type = 'text') {
   return new Promise((resolve) => {
     const modal   = document.getElementById('text-prompt-modal');
     const input   = document.getElementById('text-prompt-input');
     const titleEl = document.getElementById('text-prompt-title');
     if (!modal || !input) { resolve(null); return; }
     if (titleEl) titleEl.textContent = title || I18n.t('ui_enter_value');
+    input.type = type;
     input.value = defaultValue || '';
     _textPromptResolve = resolve;
     modal.style.display = 'flex';

@@ -15,7 +15,7 @@ let _saveTimer = null;
 let _refreshTimer = null;
 
 // ── Load state and config ─────────────────────────────────────────────────────
-async function load() {
+async function load(statusOnly) {
   try {
     // NOTE: auth.js patches the global window.fetch to automatically add
     // the Bearer token to every /api/* request. No _auth() helper needed.
@@ -23,23 +23,22 @@ async function load() {
     // ReferenceError -> load() failed silently -> the UI never got the current status.
     const [sr, cr] = await Promise.all([
       fetch('/api/tunnel/status'),
-      fetch('/api/tunnel/config'),
+      statusOnly ? null : fetch('/api/tunnel/config'),
     ]);
-    if (!sr.ok || !cr.ok) {
-      console.warn('[tunnel] load: HTTP', sr.status, cr.status);
+    if (!sr.ok || (cr && !cr.ok)) {
+      console.warn('[tunnel] load: HTTP', sr.status, cr?.status);
       return;
     }
     const st  = await sr.json();
     state = { ...state, ...st };
-    const cfg = await cr.json();
-    applyConfig(cfg);
+    if (cr) applyConfig(await cr.json());
     render();
   } catch(e) { console.warn('[tunnel] load:', e); }
 }
 
 function startAutoRefresh() {
   stopAutoRefresh();
-  _refreshTimer = setInterval(load, 10000);
+  _refreshTimer = setInterval(() => load(true), 10000)   // the form may be being filled in;
 }
 
 function stopAutoRefresh() {
@@ -279,7 +278,7 @@ async function startTunnel() {
   }
 
   // Save the config before starting
-  await saveTunnelConfig(false);
+  if (!await saveTunnelConfig(false)) return;
 
   const btn = document.getElementById('tn-start-btn');
   // Remove the static HTML's data-i18n - otherwise the next
@@ -334,16 +333,23 @@ async function saveTunnelConfig(showToast = true) {
 
   const tkn = localStorage.getItem('token') || '';
   try {
-    await fetch('/api/tunnel/config', {
+    const r = await fetch('/api/tunnel/config', {
       method: 'POST',
       headers: {'Content-Type':'application/json',
         ...(tkn ? {'Authorization': `Bearer ${tkn}`} : {})},
       body: JSON.stringify({ mode, token, hostname, duckDomain, duckToken, staticIp, staticPort,
         customHostname, customPort, customCertPath, customKeyPath, autoStart }),
     });
+    if (!r.ok) {
+      const d = await r.json().catch(() => ({}));
+      window.UI?.showToast('✗ ' + (d.error || I18n.t('in_toast_save_error')), 'error');
+      return false;
+    }
     if (showToast) window.UI?.showToast(I18n.t('in_toast_config_saved'));
+    return true;
   } catch(e) {
-    if (showToast) window.UI?.showToast(I18n.t('in_toast_save_error'), 'error');
+    window.UI?.showToast(I18n.t('in_toast_save_error'), 'error');
+    return false;
   }
 }
 
@@ -381,7 +387,7 @@ async function checkCF() {
 }
 
 async function genCert() {
-  await saveTunnelConfig(false);
+  if (!await saveTunnelConfig(false)) return;
   window.UI?.showToast(I18n.t('in_toast_generating_cert'));
   const h = {'Authorization': `Bearer ${localStorage.getItem('token')||''}`};
   try {

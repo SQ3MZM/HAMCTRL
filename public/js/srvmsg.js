@@ -10,6 +10,7 @@ window.SrvMsg = (function () {
 'use strict';
 
 const EN = {
+  'Pasmo zmienione — automat FT8/FT4 zatrzymany': 'Band changed — FT8/FT4 automation stopped',
   'Pasmo zmienione — nadawanie FT8/FT4 odwołane': 'Band changed — FT8/FT4 transmission cancelled',
   'Automat FT8/FT4 nadal pracuje w tle — zatrzymasz go przyciskiem STOP TX w oknie FT8': 'The FT8/FT4 automation is still running in the background — stop it with STOP TX in the FT8 window',
   // login, accounts
@@ -85,6 +86,12 @@ const EN = {
   'Widz nie moze przejac radia': 'A viewer cannot take over the radio',
   "Najpierw przejmij TRX (przycisk 'PRZEJMIJ TRX' w panelu OPERATORZY)": "Take over the TRX first ('TAKE OVER TRX' button in the OPERATORS panel)",
   'Najpierw przejmij radio (kliknij PRZEJMIJ TRX)': 'Take over the radio first (click TAKE OVER TRX)',
+  'Podaj poprawną datę i godzinę': 'Enter a valid date and time',
+  'Podaj pasmo i tryb': 'Enter the band and the mode',
+  'Taka nazwa uzytkownika juz istnieje': 'This user name already exists',
+  'Podaj haslo, zeby zmienic adres e-mail': 'Enter your password to change the e-mail address',
+  'FT8 TX niedostepny (brak uprawnien PTT)': 'FT8 TX not available (no PTT permission)',
+  'Trwa nadawanie — komunikat FT8/FT4 pominięty': 'Already transmitting — FT8/FT4 message skipped',
   'TRX jest w rekach: {}': 'The TRX is held by {}',
   'Tylko osoba trzymajaca TRX': 'Only for the operator holding the TRX',
   'Tylko osoba trzymajaca TRX moze zatrzymac nadawanie': 'Only the operator holding the TRX can stop the transmission',
@@ -186,6 +193,9 @@ const EN = {
   '⛔ QSY zablokowany — pasmo niedozwolone przez admina': '⛔ QSY blocked — band not allowed by the admin',
   '⛔ QSY nieudany — radio nie potwierdzilo zmiany na {} MHz (sprobuj ponownie)': '⛔ QSY failed — the radio did not confirm the change to {} MHz (try again)',
   '⚠ Nie udało się ustawić {}': '⚠ Could not set {}',
+  '⚠ Radio nie przyjęło zmiany: {}': '⚠ The radio did not accept the change: {}',
+  'Radio nie przyjęło zmiany: {}': 'The radio did not accept the change: {}',
+  '⚠ Radio nie potwierdziło nadawania': '⚠ The radio did not confirm transmitting',
   '⚠️ Radio nie odpowiada po włączeniu — sprawdź zasilanie': '⚠️ The radio does not respond after power-on — check the power supply',
   '⚠️ Waterfall nie wrócił po włączeniu radia — sprawdź czy na ekranie radia widać SCOPE':
     '⚠️ The waterfall did not come back after power-on — check that the radio screen shows SCOPE',
@@ -222,7 +232,18 @@ const EN = {
   // rotator, relays, amplifier
   'Rotator zablokowany — radio ma {}': 'Rotator blocked — the radio is held by {}',
   'Rotator zablokowany — najpierw przejmij radio': 'Rotator blocked — take over the radio first',
+  'Sterownik rotora nie odpowiada': 'The rotator controller does not answer',
+  'Nieprawidlowy azymut': 'Invalid azimuth',
+  'Połączenie nieudane: {}': 'Connection failed: {}',
+  'Nieprawidlowy token DuckDNS': 'Invalid DuckDNS token',
+  'Nieprawidlowa nazwa domeny DuckDNS (dozwolone: litery, cyfry, myslnik)': 'Invalid DuckDNS domain name (allowed: letters, digits, hyphen)',
+  'Port odpowiada': 'The port answers',
+  'Tryb symulacji (brak fizycznego portu)': 'Simulation (no physical port)',
   'Rotator nie znaleziony': 'Rotator not found',
+  'Przekazniki zablokowane - radio ma {}': 'Relays blocked - the radio is held by {}',
+  'Kopia nie zawiera aktywnego konta administratora - nic nie zmieniono': 'The backup has no active administrator account - nothing was changed',
+  'DuckDNS odrzucil domene lub token': 'DuckDNS rejected the domain or the token',
+  'brak odpowiedzi': 'no answer',
   'Nie udało się wysłać STOP do rotora (port nie odpowiada)': 'Could not send STOP to the rotator (the port does not respond)',
   'Kontroler przekaznikow niepodlaczony': 'Relay controller not connected',
   'Nieprawidlowy id przekaznika': 'Invalid relay id',
@@ -320,7 +341,7 @@ const EN = {
   'Zmiana karty nie powiodla sie': 'Changing the sound card failed',
 };
 
-const FIELDS = ['msg', 'message', 'error', 'reason', 'warning', 'text'];
+const FIELDS = ['msg', 'message', 'error', 'reason', 'warning', 'text', 'testMsg'];
 const esc = s => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 const patterns = Object.keys(EN).filter(k => k.includes('{}'))
   .sort((a, b) => b.length - a.length)          // the most specific first

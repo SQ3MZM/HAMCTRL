@@ -82,21 +82,21 @@ function _showRequestToast(callsign, fromUid) {
   `;
   toast.innerHTML = `
     <div style="color:var(--amber);font-size:12px;margin-bottom:8px;letter-spacing:1px;">
-      📻 PROŚBA O RADIO
+      ${I18n.t('rl_req_title')}
     </div>
     <div style="color:var(--text);font-size:13px;margin-bottom:14px;">
-      <b>${_esc(callsign)}</b> prosi o dostęp do TRX
+      <b>${_esc(callsign)}</b> ${I18n.t('rl_req_text')}
     </div>
     <div style="display:flex;gap:8px;">
       <button onclick="window.OpPanel.releaseRadio();document.getElementById('radio-request-toast')?.remove();"
         style="flex:1;padding:8px;background:rgba(var(--green-rgb),0.15);border:1px solid var(--green2);
         border-radius:4px;color:var(--green);font-family:var(--mono);font-size:11px;cursor:pointer;">
-        ✓ ODDAJ RADIO
+        ${I18n.t('rl_req_yes')}
       </button>
       <button onclick="window.OpPanel.rejectRequest('${_esc(fromUid)}');document.getElementById('radio-request-toast')?.remove();"
         style="flex:1;padding:8px;background:rgba(var(--red-rgb),0.1);border:1px solid rgba(var(--red-rgb),0.3);
         border-radius:4px;color:var(--red);font-family:var(--mono);font-size:11px;cursor:pointer;">
-        ✗ ODRZUĆ
+        ${I18n.t('rl_req_no')}
       </button>
     </div>
   `;

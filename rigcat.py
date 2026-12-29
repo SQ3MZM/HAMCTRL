@@ -13,7 +13,7 @@ The server looks for rigctld.exe in:
   - C:\\hamlib\\bin\\rigctld.exe
   - PATH (where rigctld)
 """
-import asyncio, re, sys, socket, subprocess, threading
+import asyncio, re, sys, socket, subprocess, threading, time
 from pathlib import Path
 from config import HAMLIB, RIGCTLD_PORT, RIGCTLD_LOG, ENV
 
@@ -88,6 +88,7 @@ class RigCAT:
         self.ptt_keyed = False        # rigctld confirmed PTT ON and not yet OFF
         self.ptt_off_pending = False  # PTT OFF not confirmed - webapp keeps retrying
         self.split     = False
+        self.vfo       = "VFOA"
         self.freq_b    = 14074000
         self.s_meter   = 0.0
         # Icom-CI-V-only concepts with no Hamlib-generic equivalent here -
@@ -101,6 +102,8 @@ class RigCAT:
         # KEYSPD (CW keyer speed) etc. - CI-V-populated cache read by the
         # CW-send code path regardless of driver (self.rig.level_values.get(...)).
         self.level_values = {}
+        self.func_values = {}
+        self._disconnected_since = None
         # DTR/RTS CW keyer state (see configure_keyer/send_cw_dtr_rts below)
         self._keyer_port  = ''
         self._keyer_line  = 'DTR'
@@ -174,6 +177,8 @@ class RigCAT:
             try:
                 return await self._cmd_once(cmd, timeout)
             except (ConnectionRefusedError, ConnectionResetError, BrokenPipeError, OSError) as e:
+                if str(e).startswith("RPRT"):
+                    raise          # rigctld is fine, the radio refused the command
                 # rigctld died mid-session (crashed, or was killed
                 # externally) - live-seen 2026-09-02: after ONE such
                 # failure, every subsequent slider command failed the same
@@ -447,7 +452,8 @@ class RigCAT:
         keying -> PTT-off sequence runs in a background task."""
         self._keyer_stop.set()
         if self._keyer_th and self._keyer_th.is_alive():
-            self._keyer_th.join(timeout=0.5)
+            # longer than the longest gap, or the old thread would go on keying
+            await asyncio.to_thread(self._keyer_th.join, 3.0)
         self._keyer_stop.clear()
 
         if self.sim:
@@ -495,11 +501,17 @@ class RigCAT:
         """Switch the active VFO (VFOA/VFOB) — Hamlib command 'V'."""
         if self.sim: return
         await self._cmd(f"V {vfo}")
+        if vfo != self.vfo:          # freq = the selected VFO, freq_b = the other one
+            self.freq, self.freq_b = self.freq_b, self.freq
+            self._pend("freq", {"type": "freq", "freq": self.freq})
+            self._pend("freqB", {"type": "freqB", "freqB": self.freq_b})
+        self.vfo = vfo
 
     async def set_func(self, func: str, on: bool):
         """Enable/disable a radio function (NB/VOX/COMP/...) — Hamlib command 'U'."""
         if self.sim: return
         await self._cmd(f"U {func} {1 if on else 0}")
+        self.func_values[func.upper()] = bool(on)
 
     # ── Generic-radio mappings for features webapp.py otherwise only
     # calls on civ.py (CI-V) ─────────────────────────────────────────────
@@ -514,6 +526,7 @@ class RigCAT:
         """Antenna tuner on/off - Hamlib func TUNER, a real 1:1 generic
         equivalent of civ.py's CI-V 1C 01 <00|01>."""
         await self.set_func("TUNER", on)
+        self.tuner = bool(on)
 
     async def set_preamp(self, level: int):
         """Preamp on/off/stage - Hamlib level PREAMP. NOTE: unlike civ.py's
@@ -542,6 +555,7 @@ class RigCAT:
             self.freq, self.freq_b = self.freq_b, self.freq
             return
         await self._cmd("G XCHG")
+        self.freq, self.freq_b = self.freq_b, self.freq
         try:
             self.freq = await self.get_freq()
         except Exception:
@@ -554,6 +568,7 @@ class RigCAT:
             self.freq_b = self.freq
             return
         await self._cmd("G CPY")
+        self.freq_b = self.freq
 
     async def set_freq_b(self, hz: int):
         """Set VFO B's frequency without disturbing the active VFO.
@@ -564,9 +579,12 @@ class RigCAT:
         CI-V transactions) and this path is only used for occasional split
         setup, not hot-path tuning."""
         if self.sim: self.freq_b = hz; return
-        await self._cmd("V VFOB")
-        await self._cmd(f"F {hz}")
-        await self._cmd("V VFOA")
+        mine, other = ("VFOB", "VFOA") if self.vfo == "VFOB" else ("VFOA", "VFOB")
+        await self._cmd(f"V {other}")
+        try:
+            await self._cmd(f"F {hz}")
+        finally:
+            await self._cmd(f"V {mine}")
         self.freq_b = hz
 
     async def start_tuner_autotune(self):
@@ -802,7 +820,7 @@ class RigCAT:
         return float(m[0]) if m else None
 
     async def _poll_loop(self):
-        fails = 0
+        fails = n = 0
         while self.connected and not self.sim:
             try:
                 f = await self.get_freq()
@@ -842,11 +860,28 @@ class RigCAT:
                         pct = max(0.0, min(100.0, pwr * 100.0 if pwr <= 1.0 else pwr))
                         self._pend("txmeter_PWR", {"type": "txmeter", "meter": "PWR",
                                                    "raw": pwr, "value": round(pct, 1), "pct": pct / 100})
+                n += 1
+                if n % 8 == 0 and "SPLIT" not in self._unsupported:
+                    try:
+                        s = (await self._cmd("s", timeout=2.0)).split()
+                        if s and s[0] in ("0", "1") and (s[0] == "1") != self.split:
+                            self.split = s[0] == "1"
+                            self._pend("split", {"type": "split", "split": self.split, "freqB": self.freq_b})
+                    except OSError as e:
+                        if "RPRT" not in str(e):
+                            raise
+                        self._unsupported.add("SPLIT")
                 fails = 0
+                if self._disconnected_since is not None:
+                    self._disconnected_since = None
+                    self._pend("link", {"type": "rig_disconnected", "since": None})
             except asyncio.CancelledError:
                 raise
             except Exception as e:
                 fails += 1
+                if fails == 5:
+                    self._disconnected_since = time.time()
+                    self._pend("link", {"type": "rig_disconnected", "since": self._disconnected_since})
                 if fails in (1, 10) or fails % 100 == 0:
                     print(f"[rig] poll error ({fails}): {type(e).__name__}: {e}", flush=True)
             await asyncio.sleep(self._POLL_S)

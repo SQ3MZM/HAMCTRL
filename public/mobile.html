@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
 <meta name="theme-color" content="#070b14">
 <title>HAMCTRL Mobile</title>
-<link rel="stylesheet" href="css/mobile.css?v=202612291800">
+<link rel="stylesheet" href="css/mobile.css?v=202612302100">
 <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/tabler-icons/2.47.0/iconfont/tabler-icons.min.css">
 </head>
 <body>
@@ -21,81 +21,86 @@
 </script>
 
 <header class="m-topbar">
-  <div class="m-conn"><span id="m-conn-dot" class="m-dot"></span><span id="m-conn-label" data-i18n="m_conn_connecting">łączenie...</span></div>
-  <!-- Radio (CI-V) disconnected-duration badge - distinct from m-conn above,
-       which only reflects the WS link to the SERVER, not the server's own
-       CI-V link to the radio (those can be up/down independently). -->
-  <span id="m-rig-disconnected-badge" style="display:none;background:rgba(var(--red-rgb),0.15);color:var(--red);font-size:10px;padding:2px 6px;border-radius:3px;font-family:var(--mono);border:1px solid rgba(var(--red-rgb),0.4);"></span>
-  <div class="m-user">
-    <span id="callsign-display">--</span>
-    <span id="user-role" class="m-role"></span>
-    <button id="m-audio-btn" class="m-icon-btn" onclick="Mobile.toggleRxAudio()" data-i18n-title="m_audio_btn_title" title="Dźwięk (odsłuch)">🔇</button>
-    <button class="m-icon-btn" onclick="I18n.toggle()" data-i18n-title="m_lang_toggle_title" title="Zmień język / Change language">🌐</button>
-    <!-- Czat (2026-09-03) — pełnoekranowy modal zamiast stałego panelu jak
-         na desktopie (za mało miejsca żeby trzymać go otwartym cały czas
-         obok reszty UI). Badge pokazuje liczbę nieprzeczytanych wiadomości
-         przyszłych, gdy modal jest zamknięty — patrz chat.js. -->
-    <button class="m-icon-btn" onclick="Mobile.openChat()" data-i18n-title="chat_hdr" title="Czat" style="position:relative;">💬<span id="m-chat-badge" class="m-chat-badge" hidden>0</span></button>
-    <button class="m-icon-btn" onclick="Mobile.openSettings()" data-i18n-title="m_settings_title" title="Ustawienia telefonu">⋮</button>
-    <button class="m-logout" onclick="Auth.logout()" data-i18n="m_logout_btn">Wyloguj</button>
+  <span id="m-conn-dot" class="m-dot"></span>
+  <div class="m-who">
+    <b id="callsign-display">--</b>
+    <span id="m-conn-label" data-i18n="m_conn_connecting">łączenie...</span>
+    <span id="m-lock-status" data-i18n="m_lock_checking">sprawdzam blokadę radia...</span>
+    <!-- Radio (CI-V) link lost: not the same as m-conn, the link to the server -->
+    <span id="m-rig-disconnected-badge" style="display:none"></span>
   </div>
-</header>
-
-<div class="m-lockbar">
-  <div id="m-lock-status" data-i18n="m_lock_checking">sprawdzam blokadę radia...</div>
+  <!-- Radio lock, on every tab: nothing can be controlled without it -->
   <button id="m-lock-btn" class="m-btn m-btn-amber m-btn-sm" onclick="Mobile.toggleLock()">...</button>
-</div>
+  <button id="m-audio-btn" class="m-icon-btn" onclick="Mobile.toggleRxAudio()" data-i18n-title="m_audio_btn_title" title="Dźwięk (odsłuch)">🔇</button>
+  <!-- Czat w oknie na cały ekran; licznik = nieprzeczytane (chat.js) -->
+  <button class="m-icon-btn" onclick="Mobile.openChat()" data-i18n-title="chat_hdr" title="Czat" style="position:relative;">💬<span id="m-chat-badge" class="m-chat-badge" hidden>0</span></button>
+  <button class="m-icon-btn" onclick="Mobile.openSettings()" data-i18n-title="m_settings_title" title="Ustawienia telefonu">⋮</button>
+</header>
 
 <div id="m-toast" class="m-toast" hidden></div>
 
 <main class="m-main">
 
   <!-- ── RADIO (własna, mobilna implementacja — freq/tryb/pasmo/PTT/metry) ── -->
-  <section class="m-tabpanel active" id="tab-radio">
-
-    <section class="m-card m-freq-card">
-      <div class="m-vfo-row">
-        <button id="m-vfoa-btn" class="m-vfo-btn active" data-vfo="VFOA" data-perm-disable="freq">VFO A</button>
-        <button id="m-vfob-btn" class="m-vfo-btn" data-vfo="VFOB" data-perm-disable="freq">VFO B</button>
-      </div>
-
-      <div id="m-freq" class="m-freq">-.---.-- MHz</div>
-      <div class="m-freq-other-row">
-        <span>VFO B</span>
-        <span id="m-freq-other" class="m-freq-other">-.---.-- MHz</span>
-      </div>
-      <div class="m-freq-hint" data-i18n="m_freq_hint">przytrzymaj częstotliwość, żeby wpisać ręcznie</div>
-
-      <div id="m-mode-row" class="m-chip-row"></div>
-
-      <div id="m-freq-strip" class="m-freq-strip" data-perm-disable="freq">
-        <div class="m-freq-strip-track">
-          <span class="m-freq-strip-hint" data-i18n="m_freq_strip_hint">◄ przeciągnij, żeby stroić ►</span>
+  <!-- One screen: the meters and PTT always stay visible, the windows with
+       functions, sliders and operators open above them. -->
+  <section class="m-tabpanel m-full active" id="tab-radio">
+    <div class="m-radio-top">
+      <div class="m-radio-scroll">
+        <div class="m-freq-box">
+          <div id="m-freq" class="m-freq" onclick="Mobile.openFreqEdit('A')">-.---.--</div>
+          <div class="m-freq-other-row" onclick="Mobile.openFreqEdit('B')">VFO B <span id="m-freq-other" class="m-freq-other">-.---.--</span> · <span data-i18n="m_freq_hint">dotknij, żeby wpisać</span></div>
+        </div>
+        <div id="m-band-row" class="m-grid6"></div>
+        <div id="m-mode-row" class="m-grid6"></div>
+        <div id="m-freq-strip" class="m-freq-strip" data-perm-disable="freq">
+          <div class="m-freq-strip-track">
+            <span class="m-freq-strip-hint" data-i18n="m_freq_strip_hint">◄ przeciągnij, żeby stroić ►</span>
+          </div>
+        </div>
+        <div class="m-grid4">
+          <button class="m-btn" data-perm-disable="freq" onclick="Mobile.step(-1000)">− 1 kHz</button>
+          <button class="m-btn" data-perm-disable="freq" onclick="Mobile.step(-100)">− 100 Hz</button>
+          <button class="m-btn" data-perm-disable="freq" onclick="Mobile.step(100)">+ 100 Hz</button>
+          <button class="m-btn" data-perm-disable="freq" onclick="Mobile.step(1000)">+ 1 kHz</button>
+        </div>
+        <div class="m-grid4">
+          <button id="m-vfo-btn" class="m-btn" data-perm-disable="freq" onclick="Mobile.vfoToggle()"><span>A</span> / <span>B</span></button>
+          <button class="m-btn" data-perm-disable="freq" onclick="Mobile.vfoSwap()">A⇄B</button>
+          <button class="m-btn" data-perm-disable="freq" onclick="Mobile.vfoEqualize()">A→B</button>
+          <button id="m-split-btn" class="m-btn" data-perm-disable="split" onclick="Mobile.toggleSplit()">SPLIT</button>
+        </div>
+        <div class="m-grid3">
+          <button class="m-btn" onclick="MobileFT8.sheet('m-sheet-func')" data-i18n="m_functions_hdr">Funkcje</button>
+          <button class="m-btn" onclick="MobileFT8.sheet('m-sheet-sliders')" data-i18n="m_sliders_btn">Suwaki</button>
+          <button class="m-btn" onclick="MobileFT8.sheet('m-sheet-ops')"><span data-i18n="m_ops_btn">Operatorzy</span> <span id="op-online-count">0</span></button>
         </div>
       </div>
 
-      <div id="m-band-row" class="m-chip-row m-band-row"></div>
-
-      <div class="m-vfo-actions">
-        <button id="m-split-btn" class="m-btn m-btn-sm" data-perm-disable="split" onclick="Mobile.toggleSplit()">SPLIT</button>
-        <button class="m-btn m-btn-sm" data-perm-disable="freq" onclick="Mobile.vfoSwap()">A⇄B</button>
-        <button class="m-btn m-btn-sm" data-perm-disable="freq" onclick="Mobile.vfoEqualize()">A→B</button>
+      <!-- Buttons made by radiofunctions.js from what the admin allowed this
+           user; the same element ids as on the desktop page. -->
+      <div class="m-sheet" id="m-sheet-func" hidden>
+      <div class="m-sheet-head"><b data-i18n="m_functions_hdr">Funkcje</b><button class="m-icon-btn" onclick="MobileFT8.sheet()">✕</button></div>
+        <div id="rig-features-buttons" class="rf-buttons-row"></div>
+        <!-- Przekazniki (relay_ui.js, reuzyty 1:1 z desktopu - ten sam
+             #relay-buttons id, ten sam /api/relay/state + /api/relay/action;
+             chowa sie samo (display:none) gdy admin nie dodal zadnego). -->
+        <div id="relay-buttons" class="rf-buttons-row" style="display:none;margin-top:8px;"></div>
+        <div class="m-grid3">
+          <label class="m-fld"><span data-i18n="m_filter_lbl">Filtr</span><select id="bw-select" class="m-select" onchange="WS.send({type:'mode', mode:AppState.mode, filterNum: parseInt(this.value)})"><option value="1">FIL1</option><option value="2">FIL2</option><option value="3">FIL3</option></select></label>
+          <label class="m-fld"><span>P.AMP</span><select id="preamp-select" class="m-select" onchange="WS.send({type:'preamp', value: parseInt(this.value)})"><option value="0">OFF</option><option value="1">P.AMP 1</option><option value="2">P.AMP 2</option></select></label>
+          <label class="m-fld"><span>ATT</span><select id="att-select" class="m-select" onchange="WS.send({type:'attenuator', value: this.value === '1'})"><option value="0">OFF</option><option value="1">ON</option></select></label>
+        </div>
       </div>
-    </section>
-
-    <!-- Operatorzy online + prośby o TRX — reużywa RadioLock/OpPanel
-         (public/js/radiolock.js, wydzielone z index.html) tymi samymi ID
-         co desktop (op-list/op-btn-*), tylko przestylizowane. Istniejący
-         prosty przełącznik zajmij/zwolnij w górnym pasku (#m-lock-status/
-         #m-lock-btn) zostaje bez zmian — to dodaje to czego brakowało:
-         listę kto jest online i obsługę próśb o radio. Powiadomienie o
-         przychodzącej prośbie (_showRequestToast) działa automatycznie
-         na całej stronie, niezależnie od tej karty. -->
-    <section class="m-card">
-      <details class="m-collapsible" open>
-        <summary class="m-card-title">
-          <span data-i18n="operators_hdr">Operatorzy</span> <span id="op-online-count" class="m-op-count">0</span>
-        </summary>
+      <!-- radiofunctions.js appends the sliders to #rig-dynamic-sliders -->
+      <div class="m-sheet" id="m-sheet-sliders" hidden>
+      <div class="m-sheet-head"><b data-i18n="m_sliders_hdr">Suwaki radia</b><button class="m-icon-btn" onclick="MobileFT8.sheet()">✕</button></div>
+        <div id="rig-dynamic-sliders" style="display:none;"></div>
+        <div class="m-log-empty" data-i18n="m_sliders_none">brak udostępnionych suwaków</div>
+      </div>
+      <!-- Operators online and requests for the radio (radiolock.js) -->
+      <div class="m-sheet" id="m-sheet-ops" hidden>
+      <div class="m-sheet-head"><b data-i18n="m_ops_btn">Operatorzy</b><button class="m-icon-btn" onclick="MobileFT8.sheet()">✕</button></div>
         <div id="op-list" class="m-op-list"></div>
         <div id="op-lock-status" class="m-op-lock-status" data-i18n="radio_free">🔓 RADIO WOLNE</div>
         <div class="m-vfo-actions">
@@ -104,72 +109,18 @@
         </div>
         <button id="op-btn-request" class="m-btn m-btn-amber m-btn-sm" onclick="RadioLock.requestRadio()" style="display:none;width:100%;margin-top:6px;" data-i18n="request_trx_btn">🙋 POPROŚ O TRX</button>
         <button id="op-btn-force" class="m-btn m-btn-sm" onclick="RadioLock.forceRelease()" style="display:none;width:100%;margin-top:6px;" data-i18n="force_release_btn">⚡ WYMUŚ (admin)</button>
-      </details>
-    </section>
+      </div>
+    </div>
 
-    <section class="m-card m-meters">
-      <div class="m-meter"><span class="m-meter-lbl">S</span><span id="m-smeter" class="m-meter-val">--</span></div>
-      <div class="m-meter"><span class="m-meter-lbl">PWR</span><span id="m-pwr" class="m-meter-val">--</span></div>
-      <div class="m-meter"><span class="m-meter-lbl">SWR</span><span id="m-swr" class="m-meter-val">--</span></div>
-      <div class="m-meter"><span class="m-meter-lbl">ALC</span><span id="m-alc" class="m-meter-val">--</span></div>
-    </section>
-
-    <section class="m-card m-ptt-card">
-      <button id="m-ptt-btn" class="m-ptt-btn" data-perm-disable="ptt">PTT</button>
-    </section>
-
-    <!-- Przyciski funkcji radia (NB/NR/COMP/MON/...) są generowane przez
-         public/js/radiofunctions.js na podstawie tego, co admin udostępnił
-         temu userowi (ten sam mechanizm co desktop — GET /api/rig/features)
-         — mobile.html tylko daje im te same ID. FILTR/P.AMP/ATT to te same
-         <select> co desktop (nigdy nie synchronizowane z powrotem z radia
-         na desktopie też — czysto "wyślij i zapomnij", stan pokazuje się
-         realnie na samym radiu). -->
-    <section class="m-card">
-      <details class="m-collapsible" open>
-        <summary class="m-card-title" data-i18n="m_functions_hdr">Funkcje</summary>
-        <div id="rig-features-buttons" class="rf-buttons-row"></div>
-        <!-- Przekazniki (relay_ui.js, reuzyty 1:1 z desktopu - ten sam
-             #relay-buttons id, ten sam /api/relay/state + /api/relay/action;
-             chowa sie samo (display:none) gdy admin nie dodal zadnego). -->
-        <div id="relay-buttons" class="rf-buttons-row" style="display:none;margin-top:8px;"></div>
-        <div class="m-select-row">
-          <span class="m-sub-lbl" data-i18n="radio_filter_lbl">FILTR (FIL1/2/3 — z menu radia)</span>
-          <select id="bw-select" class="m-select" onchange="WS.send({type:'mode', mode:AppState.mode, filterNum: parseInt(this.value)})">
-            <option value="1">FIL1</option>
-            <option value="2">FIL2</option>
-            <option value="3">FIL3</option>
-          </select>
-        </div>
-        <div class="m-select-row">
-          <span class="m-sub-lbl">P.AMP</span>
-          <select id="preamp-select" class="m-select" onchange="WS.send({type:'preamp', value: parseInt(this.value)})">
-            <option value="0">P.AMP OFF</option>
-            <option value="1">P.AMP 1 ON</option>
-            <option value="2">P.AMP 2 ON</option>
-          </select>
-        </div>
-        <div class="m-select-row">
-          <span class="m-sub-lbl">ATT</span>
-          <select id="att-select" class="m-select" onchange="WS.send({type:'attenuator', value: this.value === '1'})">
-            <option value="0">ATT OFF</option>
-            <option value="1">ATT ON</option>
-          </select>
-        </div>
-      </details>
-    </section>
-
-    <!-- id musi być na <details>, nie na sekcji-owijce: renderSliders()
-         (radiofunctions.js) robi document.getElementById('rig-dynamic-sliders')
-         i appendChild(tile) BEZPOŚREDNIO do tego elementu — gdyby id było
-         na zewnętrznym <section>, suwaki wylądowałyby POZA <details> i nie
-         dałoby się ich zwinąć. -->
-    <section class="m-card">
-      <details class="m-collapsible" id="rig-dynamic-sliders" style="display:none;">
-        <summary class="m-card-title" data-i18n="m_sliders_hdr">Suwaki radia</summary>
-      </details>
-    </section>
-
+    <div class="m-meterbox" id="m-meterbox">
+      <div class="m-rxm"><div><span>S</span><b id="m-smeter">--</b></div><div class="m-sbar"><i id="m-smeter-bar"></i></div></div>
+      <div class="m-txm">
+        <div><span data-i18n="m_pwr_lbl">MOC</span><b id="m-pwr">--</b></div>
+        <div><span>SWR</span><b id="m-swr">--</b></div>
+        <div><span>ALC</span><b id="m-alc">--</b></div>
+      </div>
+    </div>
+    <button id="m-ptt-btn" class="m-ptt-btn" data-perm-disable="ptt">PTT</button>
   </section>
 
   <!-- ── FT8/FT4 — celowo UŻYWA tych samych ID co desktop (index.html /
@@ -177,102 +128,69 @@
        makra TX, lista dekodów) była TĄ SAMĄ, już przetestowaną
        logiką z desktopu — mobile.css tylko ją inaczej stylizuje. Zero
        duplikatu logiki FT8 w mobile.js. ── -->
-  <section class="m-tabpanel" id="tab-ft8">
+  <!-- One screen without page scrolling: only the list of stations scrolls.
+       The wj-* ids belong to wsjtx.js (same code as the desktop page), the
+       "calls to me" window is mobile_ft8.js. -->
+  <section class="m-tabpanel m-full m-ft8" id="tab-ft8">
 
-    <section class="m-card">
-      <!-- Master switch for the whole FT8 pipeline (Rust decoder + waterfall
-           broadcast loop, see webapp.py::ft8_rx_enable / _ft8_waterfall_loop) -
-           desktop has always had this button (id="wj-own-rx-btn", same
-           WSJTX.toggleOwnRx()), but the mobile FT8 tab build-out never added
-           an equivalent control. Without it there was no way to ever turn
-           decoding/waterfall on from the phone - explains "black waterfall,
-           empty decode list despite strong S-meter" exactly (both the Rust
-           decode loop and the waterfall broadcast loop are gated behind
-           self._ft8_rx_enabled, which starts False on every server start). -->
-      <button id="wj-own-rx-btn" onclick="WSJTX.toggleOwnRx()" class="m-btn m-ft8-own-rx-btn" data-i18n="wj_own_rx_start">▶ START (własny RX)</button>
-      <div class="m-ft8-top-row">
-        <div class="wj-mode-switch" id="wj-mode-switch">
-          <button class="wj-mode-btn active" id="wj-mode-ft8-btn" onclick="WSJTX.setDecodeMode('FT8')">FT8</button>
-          <button class="wj-mode-btn" id="wj-mode-ft4-btn" onclick="WSJTX.setDecodeMode('FT4')">FT4</button>
-        </div>
-        <div class="wsjtx-clock-wrap">
-          <canvas id="wj-clock" width="28" height="28"></canvas>
-          <div id="wj-clock-s" class="m-ft8-clock-s">0</div>
-        </div>
-        <div class="wsjtx-status-pill" id="wj-status-pill">○ OFFLINE</div>
+    <div class="m-ft8-top">
+      <div class="wj-mode-switch" id="wj-mode-switch">
+        <button class="wj-mode-btn active" id="wj-mode-ft8-btn" onclick="WSJTX.setDecodeMode('FT8')">FT8</button>
+        <button class="wj-mode-btn" id="wj-mode-ft4-btn" onclick="WSJTX.setDecodeMode('FT4')">FT4</button>
       </div>
       <select id="wj-band-select" class="wj-band-select" onchange="WSJTX.tuneToBand(this.value)">
         <option value="" data-i18n="wj_band_placeholder">-- pasmo --</option>
       </select>
-      <div class="m-ft8-check-row">
-        <label class="m-switch-row-inline">
-          <input type="checkbox" id="wj-cq-only-toggle" onchange="WSJTX.toggleCqOnly()"> CQ
-        </label>
-        <label class="m-switch-row-inline m-hound-check">
-          <input type="checkbox" id="wj-hound-toggle" onchange="WSJTX.toggleHound(this.checked)"> HOUND
-        </label>
-        <!-- Ten sam przycisk co desktop (index.html) - WSJTX.houndConfirm()
-             istnial ale nic go nie wolalo, patrz ft8_timer_hound_ui_fixes. -->
-        <button id="wj-hound-confirm-btn" onclick="WSJTX.houndConfirm()" style="display:none;"
-          class="m-btn m-btn-amber m-btn-sm" data-i18n="wj_hound_confirm_btn">✓ POTWIERDŹ</button>
-      </div>
-      <!-- Elementy Hound ukryte tak samo jak na desktopie (index.html:
-           "Ukryte elementy Hound dla JS" - wsjtx.js sam wypelnia/czyta
-           te ID, nigdy nie mialy widocznego panelu nawet na desktopie -
-           przelacznik wyzej + dotkniecie wodospadu wystarcza do obslugi. -->
-      <input type="checkbox" id="wj-auto-seq-toggle" checked style="display:none;">
-      <div id="wj-hound-status" style="display:none;"></div>
-      <div id="wj-hound-seq" style="display:none;"></div>
-      <div id="wj-hound-step-1" style="display:none;"><span id="wj-hound-step-1-status"></span></div>
-      <div id="wj-hound-step-2" style="display:none;"><span id="wj-hound-step-2-status"></span></div>
-      <div id="wj-hound-step-3" style="display:none;"><span id="wj-hound-step-3-status"></span></div>
-      <div id="wj-hound-step-4" style="display:none;"><span id="wj-hound-step-4-status"></span></div>
-      <span id="wj-hound-fox-call" style="display:none;"></span>
-      <span id="wj-hound-tx-freq" style="display:none;"></span>
-      <span id="wj-hound-attempts" style="display:none;"></span>
-      <div id="wj-hound-active-badge" style="display:none;"></div>
-      <div id="wj-hound-desc" style="display:none;"></div>
-      <div id="wj-hound-status-inline" style="display:none;"></div>
-      <button id="wj-hound-stop-btn" style="display:none;" onclick="WSJTX.houndStop()"></button>
-    </section>
+      <div id="wj-clock-s" class="m-ft8-clock-s">0</div>
+      <button class="m-icon-btn" onclick="MobileFT8.sheet('m-sheet-set')" data-i18n-title="m_ft8_settings" title="Ustawienia FT8">⚙</button>
+    </div>
+    <div class="m-cycle"><i id="m-cycle"></i></div>
 
-    <!-- Mini-wodospad — ten sam wj-scope-canvas + wsjtx_scope.js co desktop
-         (WebGL, dane/palety identyczne), tylko nizszy przez CSS. Dotyk
-         dziala dzieki dopisanym w wsjtx_scope.js touchstart/move/end
-         (desktop mial tylko obsluge myszy). -->
-    <section class="m-card m-ft8-scope-card">
-      <div class="m-ft8-scope-wrap">
-        <canvas id="wj-scope-canvas" class="m-ft8-scope-canvas"></canvas>
-      </div>
-      <div class="m-ft8-df-row">
-        <span>RX <span id="wj-rx-df">--</span> Hz</span>
-        <span>TX <span id="wj-tx-df">--</span> Hz</span>
-      </div>
-    </section>
+    <div class="m-ft8-scope-wrap">
+      <canvas id="wj-scope-canvas" class="m-ft8-scope-canvas"></canvas>
+      <span class="m-hz rx" id="m-rx-hz"></span><span class="m-hz tx" id="m-tx-hz"></span>
+    </div>
 
-    <section class="m-card">
-      <div id="wj-autoqso-status" class="m-ft8-status" data-i18n="m_autoqso_ready">Automatyka gotowa — dotknij wywołanie CQ na liście, żeby rozpocząć QSO</div>
-      <div class="m-ft8-timer-row">
-        <span id="ft8-timer-display" class="m-ft8-timer">--:--</span>
-        <button id="ft8-timer-confirm" class="m-btn m-btn-amber m-btn-sm" onclick="FT8Timer.confirm()" style="display:none" data-i18n="m_confirm_presence">Potwierdzam obecność</button>
+    <div class="m-me" id="m-me">
+      <div class="m-me-head"><span id="m-me-title"></span><span id="ft8-timer-display" class="m-ft8-timer">--:--</span></div>
+      <div id="m-me-lines" style="display:none">
+        <div class="m-me-who"><b id="m-me-call"></b><span id="m-me-info"></span></div>
+        <div class="m-me-ln"><i data-i18n="m_me_received">odebrane</i><span id="m-me-rx"></span><small id="m-me-rx-t"></small></div>
+        <div class="m-me-ln out"><i id="m-me-tx-l"></i><span id="m-me-tx"></span><small id="m-me-tx-t"></small></div>
       </div>
-      <div class="m-ft8-actions">
-        <button id="wj-autoqso-skip" class="m-btn m-btn-red m-btn-sm" data-perm-disable="ptt" onclick="WSJTX.skipAutoQso()" style="display:none" data-i18n="m_skip_qso_btn">Pomiń QSO</button>
-        <!-- No data-perm-disable: STOP TX is a stop action (same rule as
-             ptt:false/ft8_tune_stop/webrtc_stop - never gate a stop), and
-             matches desktop's wj-halt-tx-btn which has no gate either. -->
-        <button id="wj-halt-tx-btn" class="m-btn m-btn-red m-btn-sm" onclick="WSJTX.haltTx()">STOP TX</button>
+      <div id="m-me-empty" class="m-me-empty"><b id="m-me-empty-1"></b><span id="m-me-empty-2"></span>
+        <button id="m-me-start" class="m-btn m-btn-sm" onclick="WSJTX.toggleOwnRx()" style="display:none" data-i18n="wj_own_rx_start">▶ START</button></div>
+      <div class="m-me-last" id="m-me-last"></div>
+      <div class="m-me-ask">
+        <button id="ft8-timer-confirm" class="m-btn m-btn-amber" onclick="FT8Timer.confirm()" style="display:none" data-i18n="m_confirm_presence">Potwierdzam obecność</button>
+        <!-- Ten sam przycisk co desktop (index.html) - WSJTX.houndConfirm(). -->
+        <button id="wj-hound-confirm-btn" class="m-btn m-btn-amber" onclick="WSJTX.houndConfirm()" style="display:none" data-i18n="wj_hound_confirm_btn">✓ POTWIERDŹ</button>
       </div>
-    </section>
+    </div>
 
-    <section class="m-card">
+    <div class="m-seg">
+      <button id="m-seg-all" class="active" onclick="MobileFT8.cqOnly(false)" data-i18n="m_seg_all">Wszystko</button>
+      <button id="m-seg-cq" onclick="MobileFT8.cqOnly(true)" data-i18n="m_seg_cq">Tylko CQ</button>
+    </div>
+    <div id="wj-decodes" class="m-ft8-decodes"></div>
+
+    <div class="m-dock">
+      <button id="m-cq-btn" class="m-btn" data-perm-disable="ptt" onclick="WSJTX.sendTx(1)" data-i18n="m_call_cq">Wołaj CQ</button>
+      <button id="wj-autoqso-skip" class="m-btn" data-perm-disable="ptt" onclick="WSJTX.skipAutoQso()" style="display:none" data-i18n="m_skip_qso_btn">Pomiń QSO</button>
+      <button class="m-btn" onclick="MobileFT8.sheet('m-sheet-mac')" data-i18n="m_macros_btn">Makra</button>
+      <!-- No data-perm-disable: a stop action is never gated. -->
+      <button id="wj-halt-tx-btn" class="m-btn m-stop" onclick="WSJTX.haltTx()">STOP TX</button>
+    </div>
+
+    <!-- F1-F6 and the callsign typed in by hand -->
+    <div class="m-sheet" id="m-sheet-mac" hidden>
+      <div class="m-sheet-head"><b data-i18n="m_tx_macros_hdr">Makra TX</b><button class="m-icon-btn" onclick="MobileFT8.sheet()">✕</button></div>
       <div class="m-card-title" data-i18n="m_dx_card_title">DX (znak korespondenta)</div>
-      <input id="wj-dx-call" type="text" class="m-text-input" placeholder="-- dotknij wywołanie na liście lub wpisz --"
+      <input id="wj-dx-call" type="text" class="m-text-input" autocapitalize="characters" autocomplete="off" placeholder="-- dotknij wywołanie na liście lub wpisz --"
         data-i18n-placeholder="m_dx_call_ph"
         onkeydown="if(event.key==='Enter'){WSJTX.searchDxCall(this.value)}"
         onblur="WSJTX.searchDxCall(this.value)">
-      <div class="m-card-title" style="margin-top:10px;" data-i18n="m_tx_macros_hdr">Makra TX</div>
-      <div class="wsjtx-tx-grid m-tx-grid">
+      <div class="m-tx-grid">
         <button class="wj-tx-btn m-tx-btn" id="wj-tx1" data-perm-disable="ptt" onclick="WSJTX.sendTx(1)">
           <span class="wj-tx-num m-tx-btn-lbl">F1</span>
           <span class="wj-tx-text m-tx-btn-txt" id="wj-tx1-text">CQ {MYCALL} {GRID}</span>
@@ -298,58 +216,60 @@
           <span class="wj-tx-text m-tx-btn-txt" id="wj-tx6-text">{DXCALL} RR73</span>
         </button>
       </div>
-    </section>
+      <div class="m-dock"><button class="m-btn m-stop" onclick="WSJTX.haltTx()">STOP TX</button></div>
+    </div>
 
-    <section class="m-card m-ft8-decodes-card">
-      <div class="m-card-title-row">
-        <span class="m-card-title" data-i18n="m_received_calls_hdr">Odebrane wywołania</span>
-        <span class="m-mini-btn" onclick="WSJTX.clearDecodes()" data-i18n="m_clear_btn">wyczyść</span>
+    <!-- Rarely used settings; the same ids and functions as on the desktop -->
+    <div class="m-sheet" id="m-sheet-set" hidden>
+      <div class="m-sheet-head"><b data-i18n="m_ft8_settings">Ustawienia FT8</b><button class="m-icon-btn" onclick="MobileFT8.sheet()">✕</button></div>
+      <button id="wj-own-rx-btn" onclick="WSJTX.toggleOwnRx()" class="m-btn" data-i18n="wj_own_rx_start">▶ START (własny RX)</button>
+      <label class="m-switch-row"><span>HOUND</span><input type="checkbox" id="wj-hound-toggle" onchange="WSJTX.toggleHound(this.checked)"></label>
+      <label class="m-switch-row"><span data-i18n="m_hide_worked_lbl">Ukryj pracowane (HIDE WORKED)</span><input type="checkbox" id="wj-hide-worked" onchange="WSJTX.toggleHideWorked(this)"></label>
+      <div class="m-card-title" data-i18n="m_tx_window">Nadawanie w oknie</div>
+      <div class="wj-period-switch m-ft8-period-switch" id="wj-period-switch">
+        <button class="wj-mode-btn active" id="wj-period-1-btn" onclick="WSJTX.setTxPeriod(1)">1st</button>
+        <button class="wj-mode-btn" id="wj-period-2-btn" onclick="WSJTX.setTxPeriod(2)">2nd</button>
       </div>
-      <div id="wj-decodes" class="wsjtx-decode-list m-ft8-decodes"></div>
-    </section>
+      <div class="m-ft8-freq-row">
+        <span class="m-sub-lbl">TX Hz</span>
+        <input type="number" id="wj-tx-freq-input" class="m-text-input m-ft8-freq-input" step="1" onchange="WSJTX.setTxFreqManual(this.value)">
+        <button id="wj-rx-eq-tx-btn" class="m-btn m-btn-sm" onclick="WSJTX.rxEqTx()">RX=TX</button>
+      </div>
+      <div class="m-ft8-freq-row">
+        <span class="m-sub-lbl">RX Hz</span>
+        <input type="number" id="wj-rx-freq-input" class="m-text-input m-ft8-freq-input" step="1" onchange="WSJTX.setRxFreqManual(this.value)">
+        <button id="wj-tx-eq-rx-btn" class="m-btn m-btn-sm" onclick="WSJTX.txEqRx()">TX=RX</button>
+      </div>
+      <div class="m-ft8-actions">
+        <button id="wj-tx-freeze-btn" class="m-btn m-btn-sm" onclick="WSJTX.toggleTxFreeze()" data-i18n="wj_tx_free_btn">🔓 TX WOLNY</button>
+        <button id="wj-fake-split-toggle" class="m-btn m-btn-sm" onclick="WSJTX.toggleFakeSplit()" data-i18n="wj_fake_split_off">⭕ Fake Split: OFF</button>
+      </div>
+      <div id="wj-fake-split-target" class="m-ft8-fake-split-target"></div>
+      <button class="m-btn m-btn-sm" onclick="WSJTX.clearDecodes()" data-i18n="m_clear_list">Wyczyść listę</button>
+      <div class="m-dock">
+        <button id="wj-tune-btn" class="m-btn" onclick="WSJTX.startTune()">🎵 TUNE</button>
+        <button class="m-btn m-stop" onclick="WSJTX.haltTx()">STOP TX</button>
+      </div>
+    </div>
 
-    <!-- Rzadziej dotykane ustawienia TX — zwinięte domyślnie, te same ID/
-         funkcje wsjtx.js co desktop (period switch, TX/RX freq, freeze,
-         Fake Split, TUNE). STOP TX zostaje wyżej, zawsze widoczny (bezpieczeństwo). -->
-    <section class="m-card">
-      <details class="m-collapsible">
-        <summary class="m-card-title" data-i18n="m_tx_settings_hdr">Ustawienia TX</summary>
-        <div class="wj-period-switch m-ft8-period-switch" id="wj-period-switch">
-          <button class="wj-mode-btn active" id="wj-period-1-btn" onclick="WSJTX.setTxPeriod(1)">1st</button>
-          <button class="wj-mode-btn" id="wj-period-2-btn" onclick="WSJTX.setTxPeriod(2)">2nd</button>
-        </div>
-        <div class="m-ft8-freq-row">
-          <span class="m-sub-lbl">TX Hz</span>
-          <input type="number" id="wj-tx-freq-input" class="m-text-input m-ft8-freq-input" step="1"
-            onchange="WSJTX.setTxFreqManual(this.value)">
-          <button id="wj-rx-eq-tx-btn" class="m-btn m-btn-sm" onclick="WSJTX.rxEqTx()">RX=TX</button>
-        </div>
-        <div class="m-ft8-freq-row">
-          <span class="m-sub-lbl">RX Hz</span>
-          <input type="number" id="wj-rx-freq-input" class="m-text-input m-ft8-freq-input" step="1"
-            onchange="WSJTX.setRxFreqManual(this.value)">
-          <button id="wj-tx-eq-rx-btn" class="m-btn m-btn-sm" onclick="WSJTX.txEqRx()">TX=RX</button>
-        </div>
-        <div class="m-ft8-actions">
-          <button id="wj-tx-freeze-btn" class="m-btn m-btn-sm" onclick="WSJTX.toggleTxFreeze()" data-i18n="wj_tx_free_btn">🔓 TX WOLNY</button>
-          <button id="wj-fake-split-toggle" class="m-btn m-btn-sm" onclick="WSJTX.toggleFakeSplit()" data-i18n="wj_fake_split_off">⭕ Fake Split: OFF</button>
-        </div>
-        <div id="wj-fake-split-target" class="m-ft8-fake-split-target"></div>
-        <button id="wj-tune-btn" class="m-btn m-btn-sm" onclick="WSJTX.startTune()" style="margin-top:6px;width:100%;">🎵 TUNE</button>
-      </details>
-    </section>
-
-    <!-- Filtry widoku — zwinięte, dotykane rzadko. -->
-    <section class="m-card">
-      <details class="m-collapsible">
-        <summary class="m-card-title" data-i18n="m_filters_hdr">Filtry / widok</summary>
-        <label class="m-switch-row">
-          <span data-i18n="m_hide_worked_lbl">Ukryj pracowane (HIDE WORKED)</span>
-          <input type="checkbox" id="wj-hide-worked" onchange="WSJTX.toggleHideWorked(this)">
-        </label>
-      </details>
-    </section>
-
+    <!-- Read and filled in by wsjtx.js, not shown here -->
+    <div hidden>
+      <span id="wj-autoqso-status"></span>
+      <input type="checkbox" id="wj-cq-only-toggle"><input type="checkbox" id="wj-auto-seq-toggle" checked>
+      <div id="wj-hound-status" style="display:none;"></div>
+      <div id="wj-hound-seq" style="display:none;"></div>
+      <div id="wj-hound-step-1" style="display:none;"><span id="wj-hound-step-1-status"></span></div>
+      <div id="wj-hound-step-2" style="display:none;"><span id="wj-hound-step-2-status"></span></div>
+      <div id="wj-hound-step-3" style="display:none;"><span id="wj-hound-step-3-status"></span></div>
+      <div id="wj-hound-step-4" style="display:none;"><span id="wj-hound-step-4-status"></span></div>
+      <span id="wj-hound-fox-call" style="display:none;"></span>
+      <span id="wj-hound-tx-freq" style="display:none;"></span>
+      <span id="wj-hound-attempts" style="display:none;"></span>
+      <div id="wj-hound-active-badge" style="display:none;"></div>
+      <div id="wj-hound-desc" style="display:none;"></div>
+      <div id="wj-hound-status-inline" style="display:none;"></div>
+      <button id="wj-hound-stop-btn" style="display:none;" onclick="WSJTX.houndStop()"></button>
+    </div>
   </section>
 
   <!-- ── CW — też na ID desktopu (cw.js), tylko przestylizowane na dotyk;
@@ -386,36 +306,41 @@
        ID co desktopowy pasek "SZYBKIE LOGOWANIE QSO"): pasmo/tryb/freq
        biora sie automatycznie z window.AppState (freq/mode), które
        mobile.js trzyma zsynchronizowane z własnym stanem. ── -->
-  <section class="m-tabpanel" id="tab-log">
-    <section class="m-card">
-      <div class="m-card-title" data-i18n="m_quicklog_hdr">Szybki log QSO</div>
-      <div class="m-qlog-row">
-        <input type="text" id="qlog-call" class="m-text-input" placeholder="CALL"
-          onkeydown="if(event.key==='Enter')QSOLog.quickLog()"
-          oninput="QSOLog.checkQuickLogWorkedBefore(this.value);QSOLog.updateQuickLogHint()">
+  <section class="m-tabpanel m-full" id="tab-log">
+    <div class="m-qlog-row">
+      <input type="text" id="qlog-call" class="m-text-input" autocapitalize="characters" autocomplete="off" autocorrect="off" spellcheck="false"
+        onkeydown="if(event.key==='Enter')QSOLog.quickLog()"
+        oninput="QSOLog.checkQuickLogWorkedBefore(this.value);QSOLog.updateQuickLogHint()" data-i18n-placeholder="m_log_call_ph" placeholder="ZNAK">
+      <input type="text" id="qlog-rst-s" class="m-text-input m-rst" maxlength="3" value="599" data-i18n-title="m_log_sent" title="Nadany" placeholder="599">
+      <input type="text" id="qlog-rst-r" class="m-text-input m-rst" maxlength="3" value="599" data-i18n-title="m_log_rcvd" title="Odebrany" placeholder="599">
+    </div>
+    <div class="m-qlog-row">
+      <input type="text" id="qlog-grid" class="m-text-input m-grid-in" maxlength="8" autocapitalize="characters" autocomplete="off"
+        oninput="QSOLog.updateQuickLogHint()" data-i18n-placeholder="m_log_grid_ph" placeholder="LOKATOR">
+      <div class="m-qlog-now"><span id="m-qlog-now"></span><span id="qlog-status"></span></div>
+      <button class="m-btn m-btn-amber" onclick="QSOLog.quickLog()" data-i18n="m_log_save_btn">+ ZAPISZ QSO</button>
+    </div>
+    <input type="search" id="m-log-search" class="m-text-input" autocomplete="off" oninput="Mobile.searchLog()" data-i18n-placeholder="m_log_search_ph" placeholder="🔍 szukaj znaku w logu">
+    <div id="m-log-list" class="m-log-list"><div class="m-log-empty" data-i18n="settings_loading">ładowanie...</div></div>
+
+    <div class="m-sheet" id="m-sheet-qso" hidden>
+      <div class="m-sheet-head"><b><span id="m-qe-title"></span> <small id="m-qe-time"></small></b><button class="m-icon-btn" onclick="MobileFT8.sheet()">✕</button></div>
+      <div class="m-qe" style="--c:2fr 1fr">
+        <label class="m-fld"><span data-i18n="m_log_call">Znak</span><input id="m-qe-call" class="m-text-input" autocapitalize="characters" autocomplete="off"></label>
+        <label class="m-fld"><span data-i18n="m_log_grid">Lokator</span><input id="m-qe-gridsquare" class="m-text-input" maxlength="8" autocapitalize="characters" autocomplete="off"></label>
       </div>
-      <div class="m-qlog-row">
-        <div class="m-qlog-field">
-          <span class="m-sub-lbl">SENT</span>
-          <input type="text" id="qlog-rst-s" class="m-text-input" placeholder="599" maxlength="3" value="599">
-        </div>
-        <div class="m-qlog-field">
-          <span class="m-sub-lbl">RCVD</span>
-          <input type="text" id="qlog-rst-r" class="m-text-input" placeholder="599" maxlength="3" value="599">
-        </div>
-        <div class="m-qlog-field">
-          <span class="m-sub-lbl">GRID</span>
-          <input type="text" id="qlog-grid" class="m-text-input" placeholder="KO02" maxlength="8"
-            oninput="QSOLog.updateQuickLogHint()">
-        </div>
+      <div class="m-qe" style="--c:repeat(4,1fr)">
+        <label class="m-fld"><span data-i18n="m_log_band">Pasmo</span><select id="m-qe-band" class="m-select"></select></label>
+        <label class="m-fld"><span data-i18n="m_log_mode">Emisja</span><input id="m-qe-mode" class="m-text-input" autocapitalize="characters" autocomplete="off"></label>
+        <label class="m-fld"><span data-i18n="m_log_sent">Nadany</span><input id="m-qe-rst_sent" class="m-text-input" maxlength="6"></label>
+        <label class="m-fld"><span data-i18n="m_log_rcvd">Odebrany</span><input id="m-qe-rst_rcvd" class="m-text-input" maxlength="6"></label>
       </div>
-      <button class="m-btn m-btn-amber m-btn-sm" onclick="QSOLog.quickLog()">+ LOG QSO</button>
-      <div id="qlog-status" class="m-qlog-status"></div>
-    </section>
-    <section class="m-card m-log-card">
-      <div class="m-card-title" data-i18n="m_log_hdr">Log QSO</div>
-      <div id="m-log-list" class="m-log-list"><div class="m-log-empty" data-i18n="settings_loading">ładowanie...</div></div>
-    </section>
+      <label class="m-fld"><span data-i18n="m_log_comment">Komentarz</span><input id="m-qe-comment" class="m-text-input"></label>
+      <div class="m-dock">
+        <button class="m-btn m-btn-red" onclick="Mobile.deleteQso()" data-i18n="common_delete_btn">Usuń</button>
+        <button class="m-btn active" style="flex:2" onclick="Mobile.saveQso()" data-i18n="m_log_save_edit">Zapisz zmiany</button>
+      </div>
+    </div>
   </section>
 
   <!-- ── ROTOR — reużywa rotormini.js (RotW) tak jak FT8/CW/RadioFunctions/
@@ -475,6 +400,11 @@
         <option value="" data-i18n="m_mic_default_opt">-- domyślny --</option>
       </select>
     </div>
+    <div class="m-settings-acc">
+      <span id="user-role" class="m-role"></span>
+      <button class="m-btn m-btn-sm" onclick="I18n.toggle()" data-i18n-title="m_lang_toggle_title" title="Zmień język / Change language">🌐 PL / EN</button>
+      <button class="m-btn m-btn-red m-btn-sm" onclick="Auth.logout()" data-i18n="m_logout_btn">Wyloguj</button>
+    </div>
     <div class="m-modal-actions">
       <button class="m-btn m-btn-sm" onclick="Mobile.closeSettings()" data-i18n="m_close_btn">Zamknij</button>
     </div>
@@ -500,8 +430,8 @@
   </div>
 </div>
 
-<!-- Ręczne wpisanie częstotliwości — przytrzymanie #m-freq/#m-freq-other
-     (initFreqEditGestures w mobile.js) otwiera ten modal dla VFO A/B. -->
+<!-- Ręczne wpisanie częstotliwości — dotknięcie #m-freq/#m-freq-other
+     (openFreqEdit w mobile.js) otwiera ten modal dla VFO A/B. -->
 <div id="m-freq-edit-modal" class="m-modal" style="display:none">
   <div class="m-modal-box">
     <div class="m-card-title" id="m-freq-edit-title">Częstotliwość</div>
@@ -547,22 +477,23 @@
   </div>
 </div>
 
-<script src="js/auth.js?v=202612291800"></script>
-<script src="js/i18n.js?v=202612291800"></script>
-<script src="js/srvmsg.js?v=202612291800"></script>
-<script src="js/cw.js?v=202612291800"></script>
-<script src="js/beamheading.js?v=202612291800"></script>
-<script src="js/cty_data.js?v=202612291800"></script>
-<script src="js/newones.js?v=202612291800"></script>
-<script src="js/wsjtx.js?v=202612291800"></script>
-<script src="js/wsjtx_scope.js?v=202612291800"></script>
-<script src="js/radiolock.js?v=202612291800"></script>
-<script src="js/chat.js?v=202612291800"></script>
-<script src="js/radiofunctions.js?v=202612291800"></script>
-<script src="js/relay_ui.js?v=202612291800"></script>
-<script src="js/qsolog.js?v=202612291800"></script>
-<script src="js/rotormini.js?v=202612291800"></script>
-<script src="js/mobile_audio.js?v=202612291800"></script>
-<script src="js/mobile.js?v=202612291800"></script>
+<script src="js/auth.js?v=202612302100"></script>
+<script src="js/i18n.js?v=202612302100"></script>
+<script src="js/srvmsg.js?v=202612302100"></script>
+<script src="js/cw.js?v=202612302100"></script>
+<script src="js/beamheading.js?v=202612302100"></script>
+<script src="js/cty_data.js?v=202612302100"></script>
+<script src="js/newones.js?v=202612302100"></script>
+<script src="js/wsjtx.js?v=202612302100"></script>
+<script src="js/wsjtx_scope.js?v=202612302100"></script>
+<script src="js/radiolock.js?v=202612302100"></script>
+<script src="js/chat.js?v=202612302100"></script>
+<script src="js/radiofunctions.js?v=202612302100"></script>
+<script src="js/relay_ui.js?v=202612302100"></script>
+<script src="js/qsolog.js?v=202612302100"></script>
+<script src="js/rotormini.js?v=202612302100"></script>
+<script src="js/mobile_audio.js?v=202612302100"></script>
+<script src="js/mobile_ft8.js?v=202612302100"></script>
+<script src="js/mobile.js?v=202612302100"></script>
 </body>
 </html>

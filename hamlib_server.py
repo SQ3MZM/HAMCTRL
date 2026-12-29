@@ -188,6 +188,8 @@ class HamlibSession:
                 if not self._can_control():
                     return 'RPRT 0'  # radio busy — fake success, do nothing
                 hz = int(float(args[0]))
+                if not 100_000 <= hz <= 11_000_000_000:
+                    return 'RPRT -1'
                 if self.app and self.app._vfo_refused(freq=hz):
                     return 'RPRT -9'    # transmitting: no change of band
                 self.rig.freq = hz
@@ -218,14 +220,15 @@ class HamlibSession:
                 hmode = args[0].upper()
                 bw    = int(args[1]) if len(args) >= 2 else 0
                 mode  = MODE_FROM_HAMLIB.get(hmode, hmode)
-                self.rig.mode = mode
-                if bw: self.rig.bw = bw
-                if not self.rig.sim:
+                if self.rig.sim:
+                    self.rig.mode = mode
+                    if bw: self.rig.bw = bw
+                else:
                     try:
                         await self.rig.set_mode(mode, bw)
                     except Exception as e:
                         print(f"[hamlib] set_mode ERROR for mode={mode!r}: {e!r}")
-                await self.hub.broadcast({"type":"mode","mode":mode,"bandwidth":bw,"src":"hamlib"})
+                await self.hub.broadcast({"type":"mode","mode":self.rig.mode,"bandwidth":self.rig.bw,"src":"hamlib"})
                 return 'RPRT 0'
 
             # ── PTT ────────────────────────────────────────────────────────────
@@ -280,11 +283,12 @@ class HamlibSession:
                 on = args[0] in ('1','true')
                 if self.app and self.app._vfo_refused(split=on):
                     return 'RPRT -9'
-                self.rig.split = on
-                if not self.rig.sim:
+                if self.rig.sim:
+                    self.rig.split = on
+                else:
                     try: await self.rig.set_split(on)
                     except: pass
-                await self.hub.broadcast({"type":"split","split":on,"src":"hamlib"})
+                await self.hub.broadcast({"type":"split","split":bool(self.rig.split),"src":"hamlib"})
                 return 'RPRT 0'
 
             # ── Levels ─────────────────────────────────────────────────────────

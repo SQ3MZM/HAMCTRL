@@ -108,4 +108,36 @@ async def uploads():
 asyncio.run(uploads())
 ok("HTTP codes", [webapp.App._upload_state(c) for c in (200, 201, 400, 401, 403, 404, 429, 500, 503)] ==
    ["done", "done", "rejected", "login", "login", "retry", "retry", "retry", "retry"])
+
+# ── editing ────────────────────────────────────────────────────────────
+marks = {"qsl_rcvd": "Y", "lotw_qsl_rcvd": "Y", "eqsl_qsl_sent": "Y", "pota_ref": "SP-0001", "dxcc": "269"}
+base = {"call": "SP7ZZZ", "qso_date": "20260303", "time_on": "101112", "band": "20m", "mode": "SSB"}
+e = q.add_qso("u1", {**base, **marks})["id"]
+q.update_qso("u1", e, {**base, "comment": "x"}); g = q.get_qso("u1", e)
+ok("an edit keeps confirmations and references it did not send", g["comment"] == "x" and {k: g[k] for k in marks} == marks)
+q.update_qso("u1", e, {**base, "pota_ref": ""}); ok("a field sent empty is cleared", q.get_qso("u1", e)["pota_ref"] == "")
+for bad_edit in ({"qso_date": ""}, {"time_on": "00"}, {"band": ""}, {"mode": ""}, {"qso_date": "20261341"}):
+    try: q.update_qso("u1", e, {**base, **bad_edit}); ok(f"edit refused: {bad_edit}", False)
+    except ValueError: ok(f"edit refused: {bad_edit}", True)
+q._get_conn().execute("UPDATE qso SET mode='', band='' WHERE id=?", (e,))
+ok("contacts with something missing are listed", [x["id"] for x in q.list_qsos("u1", log="incomplete")["qsos"]] == [e])
+ok("... and can be completed", q.update_qso("u1", e, base) and q.list_qsos("u1", log="incomplete")["total"] == 0)
+
+# ── bands and modes ────────────────────────────────────────────────────
+v = lambda call, **k: {"call": call, "qso_date": "20260505", "time_on": "1200", "band": "20M", "mode": "SSB", "freq": "14.2", **k}
+q.add_qsos_bulk("u5", [v("DL1A"), v("DL2A", band="70CM", freq="432.2"), v("DL3A", band="40m", mode="LSB", freq="7.1")])
+q._get_conn().execute("UPDATE qso SET band='20M' WHERE call='DL1A'")            # as older versions stored it
+calls = lambda **k: [x["call"] for x in q.list_qsos("u5", **k)["qsos"]]
+ok("band filter and lists: always 20m", calls(band="20m") == ["DL1A"] and q.list_qsos("u5", call="DL1A")["qsos"][0]["band"] == "20m")
+ok("SSB means USB and LSB too", len(calls(mode="SSB")) == 3 and calls(mode="CW") == [])
+w = q.worked_before("u5", "DL1A", "20m", "USB"); ok("imported contact counts as worked", w["worked_band"] and w["worked_all"])
+ok("sorted as numbers", calls(sort="freq", dir="asc") == ["DL3A", "DL1A", "DL2A"] and calls(sort="band", dir="asc") == ["DL2A", "DL1A", "DL3A"])
+ok("importing again adds nothing", q.add_qsos_bulk("u5", [v("DL1A"), v("DL1A", band="20m")])["duplicates"] == 2)
+
+# ── the same station again ─────────────────────────────────────────────
+s = lambda t, **k: q.add_qso("u5", v("SP2B", time_on=t, mode="USB", **k))
+a = s("130000"); ok("double click: not saved, and said so", s("130010")["duplicate"] and "duplicate" not in a)
+ok("two minutes later: a new contact", "duplicate" not in s("130200", rst_sent="57"))
+s2 = lambda t, src: q.add_qso("u5", v("SP3B", time_on=t, mode="FT8", source=src))
+s2("140000", "auto"); ok("FT8: LOG after the automation saves nothing", s2("140200", "manual").get("duplicate"))
 print("ALL OK" if not bad else f"FAILED: {bad}"); sys.exit(bool(bad))

@@ -121,31 +121,20 @@ function initAudioContext() {
     window.setTxAudioDuck = function(on) {
       const g = window._masterGain;
       if (!g) return;
-      if (window._duckUnmuteTimer) {
+      const apply = () => window.AudioControls?.syncRxGainToMode?.();
+      if (on) {
         clearTimeout(window._duckUnmuteTimer);
         window._duckUnmuteTimer = null;
-      }
-      if (on) {
-        if (window._duckPrevGain == null) window._duckPrevGain = g.gain.value;
-        g.gain.value = 0.0;
-      } else if (window._duckPrevGain != null) {
-        // FIX: un-muting used to happen the INSTANT PTT went off. With MONI
-        // enabled the radio's own TX audio rides the RX stream, which sits
-        // behind the RX jitter buffer (_audioTarget, ~180-400ms, below) —
-        // so what's about to play right after PTT-off isn't "now", it's
-        // whatever was captured _audioTarget ago, i.e. still the tail end
-        // of what we just said. Restoring gain instantly surfaced that
-        // queued tail as "hearing myself with a delay right after I
-        // stopped talking". Hold the mute for one more
-        // buffer-length so that stale audio drains silently first.
-        const delayMs = Math.round((_audioTarget || 0.18) * 1000);
+        window._rxDucked = true;
+        apply();
+      } else if (window._rxDucked && !window._duckUnmuteTimer) {
+        // The end of our own transmission is still in the RX buffer when PTT
+        // goes off: stay muted until it has played out.
         window._duckUnmuteTimer = setTimeout(() => {
           window._duckUnmuteTimer = null;
-          if (window._duckPrevGain != null) {
-            g.gain.value = window._duckPrevGain;
-            window._duckPrevGain = null;
-          }
-        }, delayMs);
+          window._rxDucked = false;
+          apply();
+        }, Math.round((_audioTarget || 0.18) * 1000));
       }
     };
 
@@ -441,8 +430,7 @@ const _sendFreqDebounced = _debounce((freq) => {
   // Check the radio lock before sending the freq
   const lock  = window.AppState?.radio_lock;
   const myUid = String(window.AppState?.my_uid || window.CurrentUser?.id || '');
-  const role  = window.CurrentUser?.role;
-  if (role !== 'admin' && (!lock?.locked || String(lock.user_id) !== myUid)) {
+  if (!lock?.locked || String(lock.user_id) !== myUid) {
     // Revert the display to the radio's actual freq
     if (window.AppState?.freq) {
       window.AppState.freq = window.AppState.freq; // trigger re-render
@@ -455,7 +443,34 @@ const _sendFreqDebounced = _debounce((freq) => {
 }, 50);
 
 // ── WebSocket ─────────────────────────────────────────────────────────────────
+// After sleep or a change of network a dead link stays "open" for minutes.
+// The server answers a ping at once, so 8 s without an answer means it is gone.
+let _lastMsg = 0, _probeAt = 0;
+function _checkLink() {
+  if (!ws || ws.readyState !== WebSocket.OPEN) return;
+  const now = Date.now();
+  if (_probeAt <= _lastMsg) {
+    if (now - _lastMsg > 4000) {
+      _probeAt = window._pingT0 = now;
+      ws.send('{"type":"ping"}');
+    }
+    return;
+  }
+  if (now - _probeAt < 8000) return;
+  console.warn('[ws] No answer from the server - reconnecting');
+  ws.onclose = ws.onmessage = null;
+  try { ws.close(); } catch (e) {}
+  ws = null;
+  S.connected = false;
+  window.UI?.updateConnectionStatus(false);
+  connect();
+}
+setInterval(_checkLink, 5000);
+window.addEventListener('online', _checkLink);
+document.addEventListener('visibilitychange', () => { if (!document.hidden) _checkLink(); });
+
 function connect() {
+  if (ws && ws.readyState <= WebSocket.OPEN) return;   // one link at a time
   if (reconnectTimer) { clearTimeout(reconnectTimer); reconnectTimer = null; }
 
   const proto = location.protocol === 'https:' ? 'wss' : 'ws';
@@ -473,6 +488,8 @@ function connect() {
 
   ws.onopen = () => {
     console.log('[ws] Connected');
+    _lastMsg = Date.now();
+    _probeAt = 0;
     // Auto-ping every 30s for ongoing latency measurement
     clearInterval(window._autoPingInterval);
     window._autoPingInterval = setInterval(() => { if (window.WS) window.WS.ping(); }, 30000);
@@ -498,7 +515,7 @@ function connect() {
     // the server now auto-starts the physical audio stream on startup,
     // so the client subscribes to receive it right away).
     _bindAudioResumeOnFirstInteraction();
-    window.WS?.enableAudio(true);
+    if (_rxPc) _rxLinkUp(); else window.WS?.enableAudio(true);
   };
 
   ws.onclose = () => {
@@ -506,6 +523,7 @@ function connect() {
     S.connected = false;
     window.UI?.updateConnectionStatus(false);
     reconnectTimer = setTimeout(connect, 3000);
+    window.Auth?.recheck?.();
   };
 
   ws.onerror = (e) => {
@@ -513,6 +531,7 @@ function connect() {
   };
 
   ws.onmessage = (e) => {
+    _lastMsg = Date.now();
     if (e.data instanceof ArrayBuffer) {
       // Binary = Opus audio frame
       playOpusFrame(e.data);
@@ -546,6 +565,13 @@ let _pttKeepTimer = null;
 function _pttKeep(on) {
   clearInterval(_pttKeepTimer);
   _pttKeepTimer = on ? setInterval(() => window.WS?.send({ type: 'ptt_keep' }), 2000) : null;
+}
+
+let _askFreqTimer = null;
+function _askFreqLater() {
+  clearTimeout(_askFreqTimer);
+  const left = 1050 - (Date.now() - S._localFreqSetAt);
+  _askFreqTimer = setTimeout(() => left > 0 ? _askFreqLater() : window.WS?.send({ type: 'freq_get' }), Math.max(0, left));
 }
 
 function handleMessage(msg) {
@@ -596,7 +622,9 @@ function handleMessage(msg) {
       // split from the moment they log in (previously everything stayed
       // dimmed until the first click).
       window.UI?.updateVFOBadges?.();
-      window.RadioFunctions?.syncStates?.({vfo: S.vfo, split: S.split});
+      window.RadioFunctions?.syncStates?.({vfo: S.vfo, split: S.split, preamp: msg.preamp, attenuator: msg.attenuator, tuner: msg.tuner});
+      S.filterNum = msg.filterNum;
+      window.UI?.refreshFilterSelect?.();
       window.Settings?.populateModels(S.models, S.rigs);
       if (msg.rotators && typeof window.RotW?.handleWS === 'function') RotW.handleWS(msg);
       // Radio power state from get_status - CRUCIAL when a new user logs
@@ -644,6 +672,7 @@ function handleMessage(msg) {
       S.connected = msg.connected ?? S.connected;
       S.sim       = msg.sim       ?? S.sim;
       window.UI?.updateTelemetry();
+      window.RadioFunctions?.syncStates?.({vfo: S.vfo, split: S.split, preamp: msg.preamp, attenuator: msg.attenuator, tuner: msg.tuner});
       window.AudioControls?.syncRxGainToMode?.();  // digi MUTE gate — see ws.js
       break;
 
@@ -685,6 +714,7 @@ function handleMessage(msg) {
       // that timeout finally expired, not until the transmission actually
       // finished a few seconds later as intended.
       window.CW?.handleWS?.(msg);
+      window.CwSidetone?.handleWS(msg);
       break;
     case 'rig_features':
       window.RadioFunctions?.handleWsMessage?.(msg);
@@ -775,7 +805,9 @@ function handleMessage(msg) {
       // broadcast it to ALL clients (including the one that was just
       // scrolling) — without this guard it overwrote S.freq with the old
       // value, which reverted the band-button highlight to the previous band.
-      if (S._localFreqSetAt && (Date.now() - S._localFreqSetAt) < 1000) break;
+      // The skipped message may be the radio refusing the change, and it is
+      // not repeated - so the server is asked again once tuning has stopped.
+      if (S._localFreqSetAt && (Date.now() - S._localFreqSetAt) < 1000) { _askFreqLater(); break; }
       S.freq = msg.freq;
       window.UI?.updateFreqDisplay();
       window.UI?.updateVFOBadges?.();  // also update the band badge
@@ -784,6 +816,7 @@ function handleMessage(msg) {
     case 'mode':
       S.mode = msg.mode;
       S.bandwidth = msg.bandwidth || S.bandwidth;
+      if (msg.filterNum) S.filterNum = msg.filterNum;
       if (msg.filterNum && S.rigUi?.driver !== 'hamlib') {
         const sel = document.getElementById('bw-select');
         if (sel) sel.value = String(msg.filterNum);
@@ -809,8 +842,6 @@ function handleMessage(msg) {
       if (msg.ptt) window.FT8Timer?.reset();
       break;
     case 'tuner':
-      S.tuner = msg.value;
-      document.getElementById('tuner-btn')?.classList.toggle('active', !!msg.value);
       window.RadioFunctions?.handleLegacyFunc?.('tuner', msg);
       break;
     case 'preamp':
@@ -886,7 +917,9 @@ function handleMessage(msg) {
       // Microphone in readiness while THIS browser holds the TRX (_txMic.setWarm).
       if (msg.locked !== undefined) {
         const _myUid = window.AppState?.my_uid || window.CurrentUser?.id;
-        _txMic.setWarm(!!msg.locked && msg.user_id != null && String(msg.user_id) === String(_myUid));
+        const _mine = !!msg.locked && msg.user_id != null && String(msg.user_id) === String(_myUid);
+        _txMic.setWarm(_mine);
+        window.Waterfall?.onLock?.(_mine);
       }
       // Update the visual graying of the Radio panel (readonly mode)
       window.UI?.applyRadioLockUI?.();
@@ -1105,7 +1138,7 @@ window.AudioControls = (function() {
   // below, which both re-run this after updating S.mode).
   function _applyRxGain() {
     const muteActive = _rxMuted && _isDigiMode(window.AppState?.mode);
-    const gain = muteActive ? 0 : _rxVol * 0.9;
+    const gain = (muteActive || window._rxDucked) ? 0 : _rxVol * 0.9;
     if (window._masterGain) window._masterGain.gain.value = gain;
     // BELT AND SUSPENDERS (2026-08-24): masterGain.gain
     // confirmed set to 0 (via window._debugAudio()) while RX audio kept
@@ -1293,6 +1326,42 @@ window._debugAudio = function() {
   return snap;
 };
 
+// The browser may refuse to play before the page is touched; the first
+// click or key then starts the sound.
+let _rxNeedTouch = false;
+function _rxPlay() {
+  const el = _rxAudioEl;
+  el?.play().then(() => { if (el === _rxAudioEl) _rxNeedTouch = false; }, (e) => {
+    if (el !== _rxAudioEl) return;
+    console.warn('[audio] RX play() error:', e);
+    _rxNeedTouch = e.name === 'NotAllowedError';
+  });
+}
+for (const ev of ['click', 'keydown', 'touchend']) {
+  document.addEventListener(ev, () => { if (_rxNeedTouch) _rxPlay(); }, { capture: true, passive: true });
+}
+
+// The control link is up. The sound has a connection of its own and usually
+// survives a break; it starts again when its request was lost while there
+// was no link, or when nothing arrives any more.
+let _rxAsked = false;
+async function _rxLinkUp() {
+  if (!window._audioEnabled || !_rxPc) return;
+  const pc0 = _rxPc;
+  if (_rxAsked) {
+    const a = await _rxReceived(pc0);
+    await new Promise(r => setTimeout(r, 1500));
+    if (!window._audioEnabled || _rxPc !== pc0 || await _rxReceived(pc0) !== a) return;
+  }
+  _closeRxWebRTC();
+  _connectRxWebRTC();
+}
+async function _rxReceived(p) {
+  let n = 0;
+  try { (await p.getStats()).forEach(s => { if (s.type === 'inbound-rtp') n += s.bytesReceived || 0; }); } catch (e) {}
+  return n;
+}
+
 function _connectRxWebRTC() {
   if (_rxPc) return;
   if (typeof RTCPeerConnection === 'undefined') {
@@ -1329,10 +1398,10 @@ function _connectRxWebRTC() {
       const el = new Audio();
       el.autoplay = true;
       el.srcObject = ev.streams[0];
-      el.play().catch((e) => console.warn('[audio] RX play() error:', e));
       _rxAudioEl = el;
+      _rxPlay();
       window._rxAudioEl = el;  // AudioControls.setRxVol (separate closure) needs this
-      window.AudioControls?.setRxVol?.(Math.round((window._masterGain ? window._masterGain.gain.value / 0.9 : 0.7) * 100));
+      window.AudioControls?.syncRxGainToMode?.();
       _rxSourceNode = audioCtx.createMediaElementSource(el);
       _rxSourceNode.connect(window._masterGain || audioCtx.destination);
     } catch (e) { console.warn('[audio] RX WebRTC track routing error:', e); }
@@ -1349,7 +1418,7 @@ function _connectRxWebRTC() {
       if (window._audioEnabled) setTimeout(() => { if (window._audioEnabled) _connectRxWebRTC(); }, 2000);
     }
   };
-  window.WS?.send({ type: 'webrtc_rx_start' });
+  _rxAsked = !!window.WS?.send({ type: 'webrtc_rx_start' });
   _startRxStatsPoll();
 }
 
@@ -1519,25 +1588,28 @@ const _txMic = (() => {
       return false;
     }
 
-    pc = new RTCPeerConnection({
+    // myPc: `pc` may be dropped or replaced while this one is being set up
+    const myPc = new RTCPeerConnection({
       iceServers: [{ urls: 'stun:stun.l.google.com:19302' }],
     });
+    pc = myPc;
 
-    pc.onicecandidate = (ev) => {
+    myPc.onicecandidate = (ev) => {
       if (ev.candidate) {
         window.WS?.send({ type: 'webrtc_ice', candidate: ev.candidate.toJSON() });
       }
     };
 
-    pc.onconnectionstatechange = () => {
-      console.log('[txmic] warm PC state:', pc.connectionState);
-      if (pc.connectionState === 'failed' || pc.connectionState === 'closed') {
+    myPc.onconnectionstatechange = () => {
+      console.log('[txmic] warm PC state:', myPc.connectionState);
+      if (pc === myPc && (myPc.connectionState === 'failed' || myPc.connectionState === 'closed')) {
         // The warm connection died (network change, long idle, server
         // restart...) - drop it so the NEXT start() rebuilds from scratch
         // instead of trying to reuse a dead connection forever.
         if (active) { active = false; cleanupMicOnly(); }
         pc = null;
         sender = null;
+        if (warm) setTimeout(_rewarm, 2000);
       }
     };
 
@@ -1545,41 +1617,44 @@ const _txMic = (() => {
     // codecs/ICE/DTLS once, up front. Real audio is attached later per PTT
     // press via sender.replaceTrack(), which reuses this same negotiated
     // transceiver and needs no new offer/answer round.
-    const transceiver = pc.addTransceiver('audio', { direction: 'sendonly' });
+    const transceiver = myPc.addTransceiver('audio', { direction: 'sendonly' });
     sender = transceiver.sender;
 
     try {
-      const offer = await pc.createOffer();
-      await pc.setLocalDescription(offer);
+      const offer = await myPc.createOffer();
+      await myPc.setLocalDescription(offer);
       window.WS?.send({ type: 'webrtc_offer', sdp: offer.sdp, sdpType: offer.type });
     } catch (e) {
       console.warn('[txmic] offer error:', e.message);
-      try { pc.close(); } catch(e2) {}
-      pc = null; sender = null;
+      try { myPc.close(); } catch(e2) {}
+      if (pc === myPc) { pc = null; sender = null; }
       return false;
     }
 
-    const _CONNECT_TIMEOUT_MS = 2500;
+    // The server answers only after gathering its ICE candidates, up to 5 s
+    const _CONNECT_TIMEOUT_MS = 10000;
     const _connectWaitT0 = performance.now();
     await new Promise((resolve) => {
-      if (pc.connectionState === 'connected') { resolve(); return; }
+      if (myPc.connectionState === 'connected') { resolve(); return; }
       let done = false;
       const finish = () => {
         if (done) return;
         done = true;
-        pc.removeEventListener('connectionstatechange', onState);
+        myPc.removeEventListener('connectionstatechange', onState);
+        clearInterval(dropped);
         clearTimeout(timer);
         resolve();
       };
       const onState = () => {
-        if (pc.connectionState === 'connected' || pc.connectionState === 'failed' ||
-            pc.connectionState === 'closed') {
+        if (pc !== myPc || myPc.connectionState === 'connected' || myPc.connectionState === 'failed' ||
+            myPc.connectionState === 'closed') {
           finish();
         }
       };
-      pc.addEventListener('connectionstatechange', onState);
+      myPc.addEventListener('connectionstatechange', onState);
+      const dropped = setInterval(onState, 250);   // closing it here gives no event
       const timer = setTimeout(() => {
-        console.warn('[txmic] warm WebRTC connection not up after', _CONNECT_TIMEOUT_MS, 'ms (state:', pc.connectionState, ')');
+        console.warn('[txmic] warm WebRTC connection not up after', _CONNECT_TIMEOUT_MS, 'ms (state:', myPc.connectionState, ')');
         finish();
       }, _CONNECT_TIMEOUT_MS);
     });
@@ -1588,9 +1663,9 @@ const _txMic = (() => {
     // happens ONCE per warm connection (session/lock), not per PTT press.
     window.WS?.send({ type: 'tx_audio_timing',
       connectWaitMs: Math.round(performance.now() - _connectWaitT0),
-      finalState: pc.connectionState });
+      finalState: myPc.connectionState });
 
-    return pc.connectionState === 'connected';
+    return pc === myPc && myPc.connectionState === 'connected';
   }
 
   // RE-ENTRANCY GUARD: start() used to
@@ -1905,11 +1980,20 @@ const _txMic = (() => {
                      : '[txmic] stopped (mic released, WebRTC connection stays warm)');
   }
 
+  // The TRX is still held but the connection was lost (network change, server
+  // restart): build it again now, not on the next PTT press.
+  function _rewarm() {
+    if (!warm || active || _startPromise || _pcPromise || pc?.connectionState === 'connected') return;
+    if (!window.WS?.isConnected() || !navigator.mediaDevices?.getUserMedia) return;
+    _ensureWarmPc().then(ok => { if (ok && warm) return _ensureMic(); })
+      .catch(e => console.warn('[txmic] reconnecting:', e && e.message));
+  }
+
   // Called on every radio_lock_state: open the mic in the background while
   // this browser holds the TRX, close it when the TRX is given up.
   function setWarm(on) {
     on = !!on;
-    if (on === warm) return;
+    if (on === warm) { _rewarm(); return; }
     warm = on;
     if (on) {
       if (!navigator.mediaDevices?.getUserMedia) return;
@@ -1940,8 +2024,7 @@ window.WS = {
     if (badge) { badge.textContent = '...'; badge.style.color = 'var(--dim)'; }
     if (!ws || ws.readyState !== WebSocket.OPEN) {
       if (badge) { badge.textContent = 'OFFLINE'; badge.style.color = 'var(--red)'; }
-      // Try to reconnect
-      connect();
+      if (!reconnectTimer) connect();
       return;
     }
     // Temporary handler for the pong message
@@ -1957,7 +2040,9 @@ window.WS = {
     if (data && data.type === 'ptt') _pttKeep(!!data.ptt);
     if (ws && ws.readyState === WebSocket.OPEN) {
       ws.send(typeof data === 'string' ? data : JSON.stringify(data));
+      return true;
     }
+    return false;
   },
   enableAudio(on) {
     window._audioEnabled = !!on;

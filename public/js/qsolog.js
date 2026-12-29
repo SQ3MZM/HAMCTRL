@@ -12,6 +12,7 @@ let _total    = 0;
 let _sortCol  = 'date';
 let _sortDir  = 'desc';
 let _editId   = null;  // null = new QSO, string = editing
+let _editQso  = null;  // the edited QSO as it is in the log
 
 // Prefer the flag for the COUNTRY NAME already resolved by QRZ.com/
 // HamQTH (far more complete/accurate than dxcc.js's simplified ~150-
@@ -326,6 +327,7 @@ async function lookupCall() {
 
 function openNew() {
   _editId = null;
+  _editQso = null;
   const now = new Date();
   const pad = n => String(n).padStart(2, '0');
   const dateStr = `${now.getUTCFullYear()}-${pad(now.getUTCMonth()+1)}-${pad(now.getUTCDate())}`;
@@ -349,8 +351,8 @@ function openNew() {
   _setField('qso-mode', S?.mode || 'SSB');
   _setField('qso-freq', S?.freq ? (S.freq / 1e6).toFixed(4) : '');
   _setField('qso-power', '100');
-  _setField('qso-rst-sent', '599');
-  _setField('qso-rst-rcvd', '599');
+  _setField('qso-rst-sent', _rstFor(S?.mode));
+  _setField('qso-rst-rcvd', _rstFor(S?.mode));
   _setField('qso-comment', '');
   _setField('qso-sat-name', '');
   _setField('qso-sat-mode', '');
@@ -369,12 +371,15 @@ function openNew() {
 
 async function openEdit(id) {
   _editId = id;
+  _editQso = null;
   const token = localStorage.getItem('token') || '';
   try {
     const r = await fetch(`/api/qsolog/${id}`, {
       headers: token ? { 'Authorization': `Bearer ${token}` } : {},
     });
     const q = await r.json();
+    if (!r.ok) throw new Error(q.error || r.status);
+    _editQso = q;
     _setField('qso-call', q.call || '');
     _setField('qso-gridsquare', q.gridsquare || '');
     _setField('qso-name', q.name || '');
@@ -431,6 +436,9 @@ async function saveQSO() {
   const timeVal = document.getElementById('qso-time')?.value || '';
   const qso_date = dateVal.replace(/-/g, '');  // YYYYMMDD
   const time_on  = timeVal.replace(':', '') + '00'; // HHMMSS
+  if (!dateVal || !timeVal || !document.getElementById('qso-band')?.value || !document.getElementById('qso-mode')?.value) {
+    window.UI?.showToast(I18n.t('log_need_fields'), 'error'); return;
+  }
 
   const qso = {
     call,
@@ -475,6 +483,21 @@ async function saveQSO() {
     qso.sat_name = qso.sat_mode = qso.band_rx = qso.freq_rx = '';
   }
 
+  // An edit starts from the contact as it is in the log: what this window
+  // doesn't show stays as it was.
+  if (_editId) {
+    if (!_editQso) return;
+    const old = _editQso;
+    const wasSat = !!(old.sat_name || old.prop_mode === 'SAT');
+    if (!wasSat && !document.getElementById('qso-is-sat')?.checked) {
+      for (const k of ['prop_mode', 'sat_mode', 'band_rx', 'freq_rx']) delete qso[k];
+    }
+    if (timeVal.replace(':', '') === String(old.time_on || '').slice(0, 4)) { delete qso.time_on; delete qso.time_off; }
+    if (old.my_call) delete qso.my_call;                 // the operator who made it, not the one editing
+    if (old.my_call || old.my_gridsquare) delete qso.my_gridsquare;
+    for (const k in old) if (!(k in qso)) qso[k] = old[k];
+  }
+
   const token  = localStorage.getItem('token') || '';
   const url    = _editId ? `/api/qsolog/${_editId}` : '/api/qsolog';
   const method = _editId ? 'PUT' : 'POST';
@@ -487,7 +510,7 @@ async function saveQSO() {
     });
     const res = await r.json();
     if (res.ok) {
-      window.UI?.showToast(_editId ? I18n.t('log_qso_updated') : I18n.t('log_qso_saved'));
+      window.UI?.showToast(res.duplicate ? I18n.t('log_already').replace('{call}', call) : _editId ? I18n.t('log_qso_updated') : I18n.t('log_qso_saved'));
       closeModal();
       load();
     } else {
@@ -568,7 +591,27 @@ function exportCSV() { _exportFetch('csv'); }
 // ── Helpers ───────────────────────────────────────────────────────────────────
 function _setField(id, val) {
   const el = document.getElementById(id);
-  if (el) el.value = val;
+  if (!el) return;
+  // A list without this value (USB-D, a rare band) gets it for this contact:
+  // left empty it would be saved empty.
+  if (el.tagName === 'SELECT') {
+    el.querySelectorAll('option[data-extra]').forEach(o => o.remove());
+    if (val && ![...el.options].some(o => o.value === val)) {
+      const o = new Option(val, val); o.dataset.extra = '1'; el.add(o, 0);
+    }
+  }
+  el.value = val;
+}
+
+// Report offered for a new contact
+function _rstFor(mode) {
+  const m = String(mode || '').toUpperCase();
+  return /^FT[48]$/.test(m) ? '' : /^(CW|RTTY|PSK|JTTY)/.test(m) ? _RST_CW : _RST_PHONE;
+}
+function modeRst() {
+  if (_editId) return;
+  const def = _rstFor(document.getElementById('qso-mode').value);
+  for (const id of ['qso-rst-sent', 'qso-rst-rcvd']) if (['', _RST_CW, _RST_PHONE].includes(document.getElementById(id).value)) _setField(id, def);
 }
 
 function _freqToBand(hz) {
@@ -680,7 +723,8 @@ async function quickLog(overrides = {}) {
     });
     const res = await r.json();
     if (res.ok) {
-      _setStatus(`✓ ${call} ${qso.band} ${qso.mode}`, 'green');
+      if (res.duplicate) _setStatus(I18n.t('log_already').replace('{call}', call), 'red');
+      else _setStatus(`✓ ${call} ${qso.band} ${qso.mode}`, 'green');
       // Clear the CALL field, RST stays at 599
       const callEl = document.getElementById('qlog-call');
       callEl.value = '';
@@ -722,7 +766,11 @@ async function importADIF(input) {
   input.value = '';
 
   let text;
-  try { text = await file.text(); }
+  try {
+    const raw = await file.arrayBuffer();
+    try { text = new TextDecoder('utf-8', { fatal: true }).decode(raw); }
+    catch (e) { text = new TextDecoder('windows-1250').decode(raw); }   // older Windows programs
+  }
   catch(e) { window.UI?.showToast(I18n.t('log_cant_read_file') + e.message, 'error'); return; }
 
   const qsos = _parseADIF(text);
@@ -770,6 +818,17 @@ async function importADIF(input) {
   load();
 }
 
+// Value of the field that starts at `from`. Its length is counted in characters
+// by some programs and in UTF-8 bytes by others: right is the one that ends
+// where the next field begins.
+function _adifValue(rec, from, len) {
+  const chars = rec.slice(from, from + len);
+  const fits = v => /^\s*(<|$)/.test(rec.slice(from + v.length)) && !/<[A-Z0-9_]+:\d+/i.test(v);
+  if (!/[^\x00-\x7f]/.test(chars) || fits(chars)) return chars;
+  const bytes = new TextDecoder().decode(new TextEncoder().encode(chars).slice(0, len));
+  return fits(bytes) ? bytes : chars;
+}
+
 function _parseADIF(text) {
   const qsos = [];
   // Skip the header (everything before <EOH>)
@@ -789,7 +848,8 @@ function _parseADIF(text) {
     while ((match = re.exec(rec)) !== null) {
       const tag = match[1].toUpperCase();
       const len = parseInt(match[2]);
-      const val = rec.slice(match.index + match[0].length, match.index + match[0].length + len);
+      const val = _adifValue(rec, re.lastIndex, len);
+      re.lastIndex += val.length;
       fields[tag] = val.trim();
     }
 
@@ -893,7 +953,7 @@ async function deleteAll() {
   const userId   = sel?.value || '';
   const userName = sel?.selectedOptions[0]?.text || '';
   const which    = _getFilters().log;
-  const who      = (userId ? I18n.t('log_delete_all_specific_user').replace('{name}', userName) : I18n.t('log_delete_all_everyone'))
+  const who      = (userId ? I18n.t('log_delete_all_specific_user').replace('{name}', userName) : I18n.t('log_delete_all_own').replace('{name}', window.CurrentUser?.callsign || window.CurrentUser?.username || ''))
     + ` — ${_logName()}`;
   if (!await window.UI?.confirmModal(I18n.t('log_confirm_delete_all_1').replace('{who}', who), { danger: true, okLabel: I18n.t('common_delete_btn') })) return;
   if (!await window.UI?.confirmModal(I18n.t('log_confirm_delete_all_2').replace('{who}', who), { danger: true, okLabel: I18n.t('log_yes_delete_btn') })) return;
@@ -1018,7 +1078,7 @@ async function checkQuickLogWorkedBefore(val) {
 window.QSOLog = {
   load, sort, clearFilters, quickLog, updateRstDefaults, importADIF, selectAll, deleteSelected, deleteAll,
   prevPage, nextPage,
-  openNew, openEdit, closeModal, saveQSO, deleteQSO, toggleSatFields, autoFillCountry, lookupCall,
+  openNew, openEdit, closeModal, saveQSO, modeRst, deleteQSO, toggleSatFields, autoFillCountry, lookupCall,
   exportADI, exportCSV, getFilters: _getFilters,
   loadAdminUsers: _loadAdminUsers, loadContests: _loadContests, pickLog,
   checkWorkedBefore, freqToBand: _freqToBand,

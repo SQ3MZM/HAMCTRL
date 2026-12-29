@@ -304,7 +304,7 @@ async function log() {
   }
   if (!r.ok) return _info('✗ ' + (r.error || ''), 'red');
   window.NewOnes?.add?.(call, Contest.band());
-  _clearLog(); _info(`✓ ${call} — ${_t('dg_saved')}`, 'green'); _drawHeard();
+  _clearLog(); r.duplicate ? _info(_t('log_already', { call }), 'red') : _info(`✓ ${call} — ${_t('dg_saved')}`, 'green'); _drawHeard();
 }
 
 // ── Waterfall ───────────────────────────────────────────────────────────────

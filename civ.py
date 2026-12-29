@@ -214,6 +214,11 @@ class CivRig:
         # periodically in the poller, so the UI sliders start from the
         # radio's actual settings, not from 0.
         self.level_values = {}
+        self.func_values = {}        # NB/NR/VOX...: True/False as read from the radio
+        self._func_ng = {}           # refusals in a row, a missing function isn't asked for again
+        self._silent = 0             # frequency queries without an answer, in a row
+        self._probe_at = 0.0         # when to look whether a switched-off radio is back
+        self._boot_until = 0.0       # silence is normal right after power ON
         self.connected = False
         self.sim       = True
         self.last_err  = ""
@@ -538,10 +543,15 @@ class CivRig:
         used DATA filter, matching the configuration already set in the
         radio — we don't change the filter's WIDTH, only which slot is active).
         """
+        mode = {"PKTUSB": "USB-D", "PKTLSB": "LSB-D"}.get(mode, mode)
+        if mode.endswith("-D") and not self.profile.get("data_mode_supported", True):
+            mode = mode[:-2]
         is_data = mode.endswith("-D")
         base_mode = mode[:-2] if is_data else mode  # "USB-D" -> "USB"
-
-        self.mode = mode  # keep the FULL name (with "-D") for the UI/higher-level logic
+        if base_mode not in self.mode_rev:
+            self.log(f"[civ] set_mode: this radio has no mode {mode!r}")
+            return False
+        old_filter = self.filter_num
         if bw:
             self.bw = bw
         if fil in (1, 2, 3):
@@ -554,8 +564,9 @@ class CivRig:
         fb = getattr(self, "filter_num", 1)
 
         if self.sim or not self._ser:
+            self.mode = mode
             self.data_mode = is_data
-            return
+            return True
 
         # Older Icoms (e.g. IC-746) predate the DATA-mode/filter-byte
         # extension to the 06 command entirely - Hamlib's own icom.c sends
@@ -566,13 +577,11 @@ class CivRig:
         # entry; defaults to True so every already-verified model (IC-7300
         # family) is unaffected.
         _has_fil_byte = self.profile.get("mode_has_filter_byte", True)
-        mb = self.mode_rev.get(base_mode, 1)
+        mb = self.mode_rev[base_mode]
         _mode_cmd = bytes([0x06, mb, fb]) if _has_fil_byte else bytes([0x06, mb])
-        _mode_resp = await asyncio.to_thread(self._transact,
-                                _mode_cmd, {0xFB, 0xFA}, 0.4)
-        if _mode_resp is None or self._resp_matched_cmd == 0xFA:
-            _why = "no ACK (timeout)" if _mode_resp is None else "radio REJECTED (NG)"
-            self.log(f"[civ] set_mode: base mode-set ({_mode_cmd.hex(' ')}) - {_why}")
+        ok = await asyncio.to_thread(self._acked, _mode_cmd)
+        if not ok:
+            self.filter_num = old_filter
 
         # Turn DATA mode on/off with a separate command (1A 06), independent
         # of the base mode — this is the actual USB<->USB-D switch on the
@@ -599,20 +608,28 @@ class CivRig:
         # of whether the radio actually switched.
         # Command 06 above may leave DATA off, while data_mode still says "on"
         # until the poller reads it (1.2 s), so DATA is always sent when wanted.
-        if self.profile.get("data_mode_supported", True) and (is_data or self.data_mode):
+        if ok and self.profile.get("data_mode_supported", True) and (is_data or self.data_mode):
             _data_fil_byte = fb if is_data else 0x00
-            _data_resp = await asyncio.to_thread(self._transact,
-                                    bytes([0x1A, 0x06, 0x01 if is_data else 0x00, _data_fil_byte]),
-                                    {0xFB, 0xFA}, 0.4)
-            if _data_resp is None or self._resp_matched_cmd == 0xFA:
-                _why = "no ACK (timeout)" if _data_resp is None else "radio REJECTED (NG)"
-                self.log(f"[civ] set_mode: DATA mode -> {is_data} FIL{_data_fil_byte} - {_why} (radio may not have switched)")
-            self.data_mode = is_data
+            ok = await asyncio.to_thread(self._acked,
+                                         bytes([0x1A, 0x06, 0x01 if is_data else 0x00, _data_fil_byte]))
+            if ok:
+                self.data_mode = is_data
+            else:
+                mode = f"{base_mode}-D" if self.data_mode else base_mode
+            self.mode = mode
             self._data_filter_initialized = True
             self._filter_width_hz = filter_width_hz(self.mode, getattr(self, "_filter_idx", 0), self.data_mode)
             self.bcast({"type": "filter_width", "hz": self._filter_width_hz,
                         "idx": getattr(self, "_filter_idx", 0), "mode": self.mode,
                         "dataMode": self.data_mode})
+        elif ok:
+            self.mode = mode
+        # The radio echoes the change in two steps (USB, then DATA); what the
+        # pages get last is the final state.
+        with self._telemetry_lock:
+            self._telemetry_pending["mode"] = {"type": "mode", "mode": self.mode,
+                                               "bandwidth": self.bw, "filterNum": self.filter_num}
+        return ok
 
     async def set_ptt(self, on: bool):
         # FIX: a PTT command must never be lost unnoticed. This had the
@@ -654,14 +671,9 @@ class CivRig:
             return
         self._tx_priority_active = True
         try:
-            resp = await asyncio.to_thread(self._transact,
-                                    bytes([0x1C, 0x00, 0x01 if on else 0x00]), {0xFB, 0xFA}, 0.4)
-            if resp is None:
-                self.log(f"[civ] set_ptt({on}): no ACK from radio - retrying once")
-                resp = await asyncio.to_thread(self._transact,
-                                        bytes([0x1C, 0x00, 0x01 if on else 0x00]), {0xFB, 0xFA}, 0.4)
-            if resp is None:
-                self.log(f"[civ] set_ptt({on}): STILL no ACK after retry - radio may NOT have "
+            confirmed = await asyncio.to_thread(self._acked, bytes([0x1C, 0x00, 0x01 if on else 0x00]))
+            if not confirmed:
+                self.log(f"[civ] set_ptt({on}): not confirmed after retry - radio may NOT have "
                          f"{'started' if on else 'stopped'} transmitting!")
                 if on:
                     self.ptt = False
@@ -933,7 +945,8 @@ class CivRig:
         # Stop a previous send
         self._keyer_stop.set()
         if self._keyer_th and self._keyer_th.is_alive():
-            self._keyer_th.join(timeout=0.5)
+            # longer than the longest gap, or the old thread would go on keying
+            await asyncio.to_thread(self._keyer_th.join, 3.0)
         self._keyer_stop.clear()
 
         if self.sim:
@@ -961,11 +974,14 @@ class CivRig:
         self.ptt = False
 
     async def set_split(self, on: bool):
-        self.split = bool(on)
-        if self.sim or not self._ser:
-            return
-        await asyncio.to_thread(self._transact,
-                                bytes([0x0F, 0x01 if on else 0x00]), {0xFB, 0xFA}, 0.4)
+        return await self._set_state("split", bool(on), bytes([0x0F, 0x01 if on else 0x00]))
+
+    async def _set_state(self, name: str, value, payload: bytes) -> bool:
+        """Send a set command and remember the value once the radio has taken it."""
+        if not (self.sim or not self._ser) and not await asyncio.to_thread(self._acked, payload):
+            return False
+        setattr(self, name, value)
+        return True
 
     async def set_power(self, on: bool):
         """
@@ -993,6 +1009,9 @@ class CivRig:
         # loop keeps polling the S-meter and prints "S-metr transact fail"
         # every second, spamming the log.
         self.powered = bool(on)
+        self._silent = 0
+        self._probe_at = time.time() + 10     # it answers for a few more seconds
+        self._boot_until = time.time() + 20
 
         if on:
             await asyncio.to_thread(self._wakeup_and_power_on)
@@ -1037,12 +1056,7 @@ class CivRig:
         vfo: 'VFOA' -> 0x00, 'VFOB' -> 0x01
         """
         _name = "VFOA" if vfo.upper() in ("VFOA", "A") else "VFOB"
-        self.vfo = _name  # track the state (also in sim — the UI needs to know the truth)
-        if self.sim or not self._ser:
-            return
-        sub = 0x00 if _name == "VFOA" else 0x01
-        await asyncio.to_thread(self._transact,
-                                bytes([0x07, sub]), {0xFB, 0xFA}, 0.4)
+        return await self._set_state("vfo", _name, bytes([0x07, 0x00 if _name == "VFOA" else 0x01]))
 
     async def vfo_equalize(self):
         """A->B: copy the frequency/mode from VFO A to VFO B (CI-V 07 A0)."""
@@ -1057,33 +1071,38 @@ class CivRig:
         # which looked fine in the UI but the radio's real VFO B - revealed
         # by actually switching to it or engaging split - still had the OLD
         # frequency).
-        await asyncio.to_thread(self._transact,
-                                bytes([0x07, 0xA0]), {0xFB, 0xFA}, 0.4)
+        if not await asyncio.to_thread(self._acked_once, bytes([0x07, 0xA0])):
+            return False
         self.freq_b = self.freq
+        return True
 
     async def vfo_swap(self):
         """A<->B: swap VFO A and B (CI-V 07 B0)."""
         if self.sim or not self._ser:
             self.freq, self.freq_b = self.freq_b, self.freq
             return
-        await asyncio.to_thread(self._transact,
-                                bytes([0x07, 0xB0]), {0xFB, 0xFA}, 0.4)
+        if not await asyncio.to_thread(self._acked_once, bytes([0x07, 0xB0])):
+            return False
         self.freq, self.freq_b = self.freq_b, self.freq
+        return True
 
     async def set_func(self, func: str, on: bool):
         """
         Turn a radio function on/off — CI-V cmd 0x16 <sub> <00|01>.
         The name->subcommand mapping is in the model profile (profile['funcs']).
         """
+        func = func.upper()
         if self.sim or not self._ser:
-            return
-        funcs = self.profile.get("funcs", {})
-        sub = funcs.get(func.upper())
+            self.func_values[func] = bool(on)
+            return True
+        sub = self.profile.get("funcs", {}).get(func)
         if sub is None:
             self.log(f"[civ] set_func: unknown function '{func}' for {self.profile.get('name')}")
-            return
-        await asyncio.to_thread(self._transact,
-                                bytes([0x16, sub, 0x01 if on else 0x00]), {0xFB, 0xFA}, 0.4)
+            return False
+        if not await asyncio.to_thread(self._acked, bytes([0x16, sub, 0x01 if on else 0x00])):
+            return False
+        self.func_values[func] = bool(on)
+        return True
 
     async def set_preamp(self, level: int):
         """
@@ -1091,23 +1110,14 @@ class CivRig:
         level: 0=OFF, 1=Preamp1 (P.AMP1), 2=Preamp2 (P.AMP2, IC-7300/7610 etc. only)
         """
         level = max(0, min(2, int(level)))
-        self.preamp = level
-        if self.sim or not self._ser:
-            return
-        await asyncio.to_thread(self._transact,
-                                bytes([0x16, 0x02, level]), {0xFB, 0xFA}, 0.4)
+        return await self._set_state("preamp", level, bytes([0x16, 0x02, level]))
 
     async def set_attenuator(self, on: bool):
         """
         Attenuator — CI-V 11 <00|20>.
         The IC-7300 has one 20dB attenuator stage: 00=OFF, 20=ON (20dB).
         """
-        on = bool(on)
-        self.attenuator = on
-        if self.sim or not self._ser:
-            return
-        await asyncio.to_thread(self._transact,
-                                bytes([0x11, 0x20 if on else 0x00]), {0xFB, 0xFA}, 0.4)
+        return await self._set_state("attenuator", bool(on), bytes([0x11, 0x20 if on else 0x00]))
 
     async def set_tuner(self, on: bool):
         """
@@ -1115,12 +1125,7 @@ class CivRig:
         00=OFF (tuner bypassed), 01=ON (tuner switched into the signal
         path — required before AUTOTUNE).
         """
-        on = bool(on)
-        self.tuner = on
-        if self.sim or not self._ser:
-            return
-        await asyncio.to_thread(self._transact,
-                                bytes([0x1C, 0x01, 0x01 if on else 0x00]), {0xFB, 0xFA}, 0.4)
+        return await self._set_state("tuner", bool(on), bytes([0x1C, 0x01, 0x01 if on else 0x00]))
 
     async def start_tuner_autotune(self):
         """
@@ -1176,17 +1181,10 @@ class CivRig:
         # CI-V 0x14: subcommand + 2-byte BCD (0000-0255)
         bcd = self._int_to_bcd2(civ_val)
 
-        # Update the local cache right away (optimistically) — a read from
-        # the radio will happen on the next _read_all_levels()/poller cycle
-        # and may correct it, but this lets the UI/other clients see the
-        # new value immediately after the WS broadcast (if webapp.py does one).
+        if not await asyncio.to_thread(self._acked, bytes([0x14, lvl["sub"]]) + bcd):
+            return False
         self.level_values[level_name.upper()] = value
-
-        if self.sim or not self._ser:
-            return
-
-        await asyncio.to_thread(self._transact,
-                                bytes([0x14, lvl["sub"]]) + bcd, {0xFB, 0xFA}, 0.4)
+        return True
 
     def _read_level(self, level_name: str, lvl: dict) -> float | None:
         """
@@ -1412,6 +1410,7 @@ class CivRig:
             actions.append({
                 "id": f"func_{func_name.lower()}", "label": label, "group": "func",
                 "kind": "func_toggle", "value": func_name,
+                "on": bool(self.func_values.get(func_name)),
             })
 
         sliders = []
@@ -1793,6 +1792,20 @@ class CivRig:
             expect = {expect}
         with self._txlock:
             return self._transact_locked(payload, expect, timeout, sub)
+
+    def _acked(self, payload: bytes) -> bool:
+        """Send a set command; True when the radio confirmed it (FB). Repeated
+        once: set_freq doesn't wait for its answer, so a refusal or a missing
+        reply may belong to the frequency command sent just before."""
+        for _ in range(2):
+            if not self._ser:
+                return False
+            with self._txlock:
+                if (self._transact_locked(payload, {0xFB, 0xFA}, 0.4) is not None
+                        and self._resp_matched_cmd == 0xFB):
+                    return True
+        self.log(f"[civ] {payload.hex(' ')}: refused or not answered")
+        return False
 
     def _transact_locked(self, payload: bytes, expect, timeout: float, sub: int = None):
         """Core of _transact(), assuming _txlock is ALREADY held by the
@@ -2192,6 +2205,31 @@ class CivRig:
             self._scope_last = time.time()
             return
 
+    def _acked_once(self, payload: bytes) -> bool:
+        """For commands that must not be repeated (a second A/B swap undoes the
+        first one): False only when the radio refused."""
+        with self._txlock:
+            return (self._transact_locked(payload, {0xFB, 0xFA}, 0.4) is None
+                    or self._resp_matched_cmd == 0xFB)
+
+    def _poll_function(self, k: int):
+        """Read one function switch (NB, NR, VOX...). MON is left out: its
+        button is the page's own monitor."""
+        funcs = [(name, sub) for name, sub in self.profile.get("funcs", {}).items()
+                 if name != "MON" and self._func_ng.get(name, 0) < 3]
+        if not funcs:
+            return
+        name, sub = funcs[k % len(funcs)]
+        p = self._transact(bytes([0x16, sub]), {0x16, 0xFA}, 0.3, sub=sub)
+        if p == b"":
+            self._func_ng[name] = self._func_ng.get(name, 0) + 1
+        elif p and len(p) >= 2:
+            self._func_ng[name] = 0
+            on = p[1] != 0
+            if on != self.func_values.get(name):
+                self.func_values[name] = on
+                self.bcast({"type": "func_state", "id": f"func_{name.lower()}", "value": on})
+
     def _poller_loop(self):
         """Periodically poll freq/mode/S-meter/filter (responses update state in the reader)."""
         n = 0
@@ -2207,6 +2245,12 @@ class CivRig:
                         self.log("[civ] Radio off — telemetry paused")
                         _off_logged = True
                     time.sleep(1.0)
+                    # It can also be switched on at its own front panel
+                    if time.time() >= self._probe_at:
+                        self._probe_at = time.time() + 3
+                        if self._transact(bytes([0x03]), {0x03, 0x00}, 0.3) and not self.powered:
+                            self.powered = True
+                            self.bcast({"type": "rig_power", "on": True})
                     continue
                 if _off_logged:
                     self.log("[civ] Radio on — telemetry resumed")
@@ -2218,7 +2262,26 @@ class CivRig:
                 if self._tx_priority_active:
                     time.sleep(0.02)
                     continue
-                self._transact(bytes([0x03]), {0x03, 0x00}, 0.3)        # freq
+                if self._transact(bytes([0x03]), {0x03, 0x00}, 0.3):    # freq
+                    self._silent = 0
+                    if self._disconnected_since is not None:
+                        self._disconnected_since = None
+                        self.bcast({"type": "rig_disconnected", "since": None})
+                elif not self.ptt and self.powered:
+                    # Switched off at its front panel, or the cable is out
+                    self._silent += 1
+                    if self._silent >= 8 and time.time() > self._boot_until:
+                        self._silent = 0
+                        self.powered = False
+                        self._probe_at = time.time() + 3
+                        self._disconnected_since = time.time()
+                        self.bcast({"type": "rig_disconnected", "since": self._disconnected_since})
+                        self.bcast({"type": "rig_power", "on": False})
+                    n += 1
+                    time.sleep(0.3)
+                    continue
+                if n % 2 == 0 and not self.ptt:
+                    self._poll_function(n // 2)
                 if n % 4 == 0:
                     self._transact(bytes([0x04]), {0x04, 0x01}, 0.3)    # mode
                 # VFO B (inactive VFO): CI-V 25 01 -> response [01, 5B freq BCD]
@@ -2590,7 +2653,7 @@ class CivRig:
                 # (11 -> response [00|20]) — polled every ~1.2s (rarely
                 # change, usually set manually on the radio's panel).
                 if n % 4 == 3:
-                    pp = self._transact(bytes([0x16, 0x02]), {0x16}, 0.3)
+                    pp = self._transact(bytes([0x16, 0x02]), {0x16}, 0.3, sub=0x02)
                     if pp and len(pp) >= 2 and pp[0] == 0x02:
                         new_pre = pp[1]
                         if new_pre in (0, 1, 2) and new_pre != self.preamp:

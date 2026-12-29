@@ -204,16 +204,25 @@ async fn async_main() {
         info!("Audio WSS    : {} (SSL)", wss_addr);
     }
 
-    if let Some(tls_acceptor) = ssl_ctx {
+    if let Some(mut tls_acceptor) = ssl_ctx {
         let wss_listener = bind_with_retry(&wss_addr, "wss").await;
         let atx3    = audio_tx.clone();
         let atx_lo3 = audio_tx_lo.clone();
         let mix3 = mixer.clone();
         let cfg3 = cfg.clone();
         tokio::spawn(async move {
+            let mut loaded = ssl_stamp(&cfg3).await;
             loop {
                 if let Ok((stream, addr)) = wss_listener.accept().await {
                     info!("WSS: {}", addr);
+                    // A renewed certificate is used from the next connection on
+                    let now = ssl_stamp(&cfg3).await;
+                    if now != loaded {
+                        if let Some(new) = load_ssl_ctx(&cfg3).await {
+                            tls_acceptor = new;
+                            loaded = now;
+                        }
+                    }
                     let ahi  = atx3.clone();
                     let alo  = atx_lo3.clone();
                     let mix4 = mix3.clone();
@@ -250,6 +259,13 @@ async fn async_main() {
             }
         }
     }
+}
+
+/// Modification times of the certificate and key files. Both, because they are
+/// written one after the other.
+async fn ssl_stamp(cfg: &SharedConfig) -> [Option<std::time::SystemTime>; 2] {
+    let c = cfg.read().await;
+    [c.ssl_cert(), c.ssl_key()].map(|p| std::fs::metadata(p).and_then(|m| m.modified()).ok())
 }
 
 async fn load_ssl_ctx(cfg: &SharedConfig) -> Option<Arc<rustls::ServerConfig>> {

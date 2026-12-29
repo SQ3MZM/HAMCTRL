@@ -13,6 +13,8 @@
  *      mobile browsers require a real user gesture before an AudioContext
  *      is allowed to play anything; desktop just "hopes" for an incidental
  *      first click/keypress since it has no RX toggle left in its UI.
+ *      Sound left on last time starts by itself, at the latest with the
+ *      first touch of the page.
  *
  *   2. TX microphone (2026-11-14, same model as desktop ws.js _txMic):
  *      the WebRTC connection is negotiated ONCE and kept warm, and the
@@ -50,8 +52,21 @@
 // <audio> element - the browser's own built-in WebRTC jitter buffer/PLC
 // handles it, no hand-tuned buffer logic needed here.
 let audioEnabled = false;
+let rxAsked = false;      // the request for sound really left the phone
+let needTouch = false;    // the browser refused to play before the page is touched
 let rxPc = null;
 let rxAudioEl = null;
+let rxFails = 0;
+
+// The sound could not be started: a few more tries, then the button shows it is off.
+function _rxFailed(why) {
+  closeRxWebRTC();
+  if (!audioEnabled) return;
+  if (++rxFails < 4) { setTimeout(() => { if (audioEnabled) connectRxWebRTC(); }, 3000); return; }
+  audioEnabled = false;
+  window.Mobile?.showToast?.(I18n.t('m_rx_error_prefix') + why, 'error');
+  window.Mobile?.renderAudio?.();
+}
 
 // Returns the new enabled state (false if it failed to start, e.g. no
 // WebRTC support — caller should reflect that back into the UI).
@@ -62,13 +77,46 @@ function enableRx(on) {
     return false;
   }
   audioEnabled = true;
+  rxFails = 0;
   connectRxWebRTC();
   return true;
+}
+
+function _play() {
+  const el = rxAudioEl;
+  el?.play().then(() => { needTouch = false; }, (e) => {
+    if (el !== rxAudioEl) return;
+    console.warn('[maudio] RX play() error:', e);
+    needTouch = e.name === 'NotAllowedError';
+  }).then(() => window.Mobile?.renderAudio?.());
+}
+// Any touch of the page will do; the speaker button has its own handler.
+for (const ev of ['click', 'touchend']) document.addEventListener(ev, (e) => {
+  if (needTouch && !e.target.closest?.('#m-audio-btn')) _play();
+}, true);
+
+// The control link is up (`again`: after a break). The sound has a connection of its own and usually
+// survives; it starts again only when nothing arrives any more (its request
+// may have been lost while there was no link, or the phone changed network).
+async function onLinkUp(again) {
+  if (audioEnabled && !rxAsked) { closeRxWebRTC(); connectRxWebRTC(); }
+  else if (audioEnabled && again) {
+    const pc0 = rxPc, a = await _received(pc0);
+    await new Promise(r => setTimeout(r, 1500));
+    if (audioEnabled && rxPc === pc0 && await _received(pc0) === a) { closeRxWebRTC(); connectRxWebRTC(); }
+  }
+  if (warm && !micActive && pc?.connectionState !== 'connected') _ensurePc().catch(() => {});
+}
+async function _received(p) {
+  let n = 0;
+  try { (await p.getStats()).forEach(s => { if (s.type === 'inbound-rtp') n += s.bytesReceived || 0; }); } catch (e) {}
+  return n;
 }
 
 function connectRxWebRTC() {
   if (rxPc) return;
   if (typeof RTCPeerConnection === 'undefined') {
+    audioEnabled = false;
     window.Mobile?.showToast?.(I18n.t('m_no_webrtc'), 'error');
     return;
   }
@@ -80,10 +128,11 @@ function connectRxWebRTC() {
     if (!rxAudioEl) rxAudioEl = new Audio();
     rxAudioEl.srcObject = ev.streams[0];
     rxAudioEl.autoplay = true;
-    rxAudioEl.play().catch((e) => console.warn('[maudio] RX play() error:', e));
+    _play();
   };
   rxPc.onconnectionstatechange = () => {
     console.log(`[maudio] RX WebRTC connectionState=${rxPc?.connectionState}`);
+    if (rxPc?.connectionState === 'connected') rxFails = 0;
     // No retry here for 'disconnected' - that state is often transient
     // (brief ICE hiccup) and can self-recover; only 'failed'/'closed' are
     // terminal. Auto-reconnect after a short delay if RX is still
@@ -96,7 +145,7 @@ function connectRxWebRTC() {
       if (audioEnabled) setTimeout(() => { if (audioEnabled) connectRxWebRTC(); }, 2000);
     }
   };
-  window.WS?.send({ type: 'webrtc_rx_start' });
+  rxAsked = !!window.WS?.send({ type: 'webrtc_rx_start' });
 }
 
 async function onRxOffer(msg) {
@@ -108,7 +157,7 @@ async function onRxOffer(msg) {
     window.WS?.send({ type: 'webrtc_rx_answer', sdp: answer.sdp, sdpType: answer.type });
   } catch (e) {
     console.warn('[maudio] RX offer handling error:', e);
-    closeRxWebRTC();
+    _rxFailed(e.message || e.name);
   }
 }
 
@@ -122,8 +171,7 @@ function closeRxWebRTC() {
 }
 
 function onRxWebrtcError(msg) {
-  window.Mobile?.showToast?.(I18n.t('m_mic_error_prefix') + (msg.error || ''), 'error');
-  closeRxWebRTC();
+  _rxFailed(msg.error || '');
 }
 
 // ── TX (microphone) — warm connection + mic in readiness, see file header ──
@@ -188,7 +236,7 @@ async function _ensurePcInner() {
       if (['connected', 'failed', 'closed'].includes(myPc.connectionState)) finish();
     };
     myPc.addEventListener('connectionstatechange', onState);
-    const timer = setTimeout(finish, 2500);
+    const timer = setTimeout(finish, 10000);   // the server needs up to 5 s to answer
   });
   return pc === myPc && myPc.connectionState === 'connected';
 }
@@ -313,7 +361,7 @@ function onWebrtcError(msg) {
 }
 
 window.MobileAudio = {
-  enableRx, isRxEnabled: () => audioEnabled,
+  enableRx, isRxEnabled: () => audioEnabled, isSilent: () => needTouch, play: _play, onLinkUp,
   startMicTx, stopMicTx, onAnswer, onRemoteIce, onWebrtcError, setWarm,
   isMicActive: () => micActive,
   onRxOffer, onRxWebrtcError,

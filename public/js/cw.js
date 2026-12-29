@@ -17,6 +17,15 @@ const MACROS_KEY = 'cwMacros';
 let macros      = [];
 let cwActive    = false;
 let cwMethod    = 'dtr';
+let _cwTimer    = null;
+
+// The end of a text is announced by the server; should that message get lost,
+// the state clears itself a while after the text must have ended.
+function _setActive(on, seconds = 20) {
+  cwActive = on;
+  clearTimeout(_cwTimer);
+  if (on) _cwTimer = setTimeout(() => { cwActive = false; }, (seconds + 8) * 1000);
+}
 
 // Default macros (used on first run / when nothing is saved in localStorage)
 const DEFAULT_MACROS = [
@@ -152,23 +161,7 @@ async function sendText(text, extra = {}) {
   // optimistically, closes that window: any repeat tap while our own
   // request is in flight now correctly stops it instead of racing a
   // second send.
-  cwActive = true;
-  // FIX. The optimistic cwActive=true above has no recovery path if
-  // the fetch itself throws (dropped connection, server restart mid-
-  // request) - the old code had no try/catch here, so an exception left
-  // cwActive stuck true FOREVER: every later tap saw cwActive===true and
-  // called stopCW() instead of sending, forever, even though nothing was
-  // actually transmitting server-side. A safety timeout (below) also
-  // guards the case where the request itself succeeds but the
-  // 'cw_done'/'cw_stopped'/'cw_error' WS confirmation never arrives (a
-  // dropped WS reconnect mid-transmission) - self-heals either way
-  // instead of requiring a page reload.
-  const _cwSafetyTimer = setTimeout(() => {
-    if (cwActive) {
-      cwActive = false;
-      console.warn('[cw] cwActive force-cleared by safety timeout (no cw_done/error arrived)');
-    }
-  }, 20000); // generous: even a long macro at low WPM finishes well under this
+  _setActive(true);
   try {
     // {CALL} and {RST} used to be filled in from the "Quick QSO log" form
     // (removed). They remain as placeholders for the user to type manually
@@ -189,8 +182,7 @@ async function sendText(text, extra = {}) {
       body: JSON.stringify({ text, vars }),
     });
     if (r.status === 401) {
-      cwActive = false;
-      clearTimeout(_cwSafetyTimer);
+      _setActive(false);
       window.UI?.showToast(I18n.t('cw_err_auth'), 'error');
       return;
     }
@@ -199,21 +191,12 @@ async function sendText(text, extra = {}) {
       // The send never actually started (rejected before any PTT/keying) -
       // undo the optimistic flag so the button/Escape-to-stop don't get
       // stuck thinking a transmission is running when none is.
-      cwActive = false;
-      clearTimeout(_cwSafetyTimer);
+      _setActive(false);
       window.UI?.showToast('✗ CW: ' + (res.error || I18n.t('profile_error_fallback')), 'error');
     }
-    // res.ok === true: DELIBERATELY leave cwActive=true and the safety
-    // timer RUNNING here - the fetch resolving successfully only means
-    // the server accepted and finished the transmission (it blocks until
-    // done), not that we've received the 'cw_done' WS confirmation that
-    // normally clears cwActive (handleWS below). If that WS message gets
-    // lost (a reconnect mid-transmission), the timer is the only thing
-    // that will ever clear it - clearing it here unconditionally would
-    // remove that backstop in exactly the case it exists for.
+    // Accepted: 'cw_done' clears the state (or the timer, see _setActive).
   } catch (e) {
-    cwActive = false;
-    clearTimeout(_cwSafetyTimer);
+    _setActive(false);
     window.UI?.showToast(I18n.t('cw_err_conn') + e.message, 'error');
   }
 }
@@ -269,7 +252,7 @@ async function openDTRPort(port) {
 // ── WS handler ────────────────────────────────────────────────────────────────
 function handleWS(msg) {
   if (msg.type === 'cw_sending') {
-    cwActive = true;
+    _setActive(true, msg.duration);
     const st = document.getElementById('cw-status');
     if (st) {
       st.innerHTML = `<span style="color:var(--red)">▶ TX</span> <span style="font-size:10px;opacity:0.8">[${msg.method||''}]</span> ${esc(msg.text||'')}`;
@@ -277,13 +260,13 @@ function handleWS(msg) {
     document.querySelectorAll('.cw-send-btn').forEach(b => b.classList.add('cw-tx'));
   }
   if (msg.type === 'cw_done' || msg.type === 'cw_stopped') {
-    cwActive = false;
+    _setActive(false);
     const st = document.getElementById('cw-status');
     if (st) { st.innerHTML = I18n.t('cw_status_ready'); st.style.color = 'var(--dim)'; }
     document.querySelectorAll('.cw-send-btn').forEach(b => b.classList.remove('cw-tx'));
   }
   if (msg.type === 'cw_error') {
-    cwActive = false;
+    _setActive(false);
     const st = document.getElementById('cw-status');
     if (st) { st.textContent = '✗ ' + (msg.error||''); st.style.color = 'var(--red)'; }
     document.querySelectorAll('.cw-send-btn').forEach(b => b.classList.remove('cw-tx'));

@@ -234,6 +234,7 @@ class WebRTCAudioSender:
             # something else entirely (ICE fine, DTLS or media path issue).
             print(f"[webrtc-rx] ICE state: {pc.iceConnectionState}")
 
+        self._unanswered_task = asyncio.create_task(self._drop_unanswered(pc))
         offer = await pc.createOffer()
         await pc.setLocalDescription(offer)
 
@@ -246,6 +247,23 @@ class WebRTCAudioSender:
             await asyncio.sleep(0.1)
 
         return {"sdp": pc.localDescription.sdp, "type": pc.localDescription.type}
+
+    _ANSWER_S = 30.0
+
+    async def _drop_unanswered(self, pc):
+        """A page closed right after opening never answers the offer. Such a
+        connection does not end by itself and would hold its UDP ports and
+        its audio queue until the server is restarted."""
+        await asyncio.sleep(self._ANSWER_S)
+        if self._pc is pc and pc.connectionState == "new":
+            print("[webrtc-rx] offer never answered - closing", flush=True)
+            await self.close()
+            if self._on_failed:
+                self._on_failed()
+
+    @property
+    def unanswered(self) -> bool:
+        return self._pc is not None and self._pc.connectionState == "new"
 
     async def set_answer(self, sdp: str, type_: str = "answer"):
         if not self._pc:

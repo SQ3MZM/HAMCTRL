@@ -279,8 +279,7 @@ window.DXCluster = (function() {
     // show a toast but we can explain it more clearly from the DX Cluster tab).
     const lock  = window.AppState?.radio_lock;
     const myUid = String(window.AppState?.my_uid || window.CurrentUser?.id || '');
-    const role  = window.CurrentUser?.role;
-    const canControl = role === 'admin' || (lock?.locked && String(lock.user_id) === myUid);
+    const canControl = (lock?.locked && String(lock.user_id) === myUid);
     if (!canControl) {
       const holder = lock?.callsign || lock?.username || '';
       const reason = lock?.locked && holder
@@ -414,8 +413,10 @@ window.DXCluster = (function() {
       badge.textContent = I18n.t('dx_disconnected') + (message ? ' — ' + message : '');
       badge.style.color = 'var(--dim)';
       badge.style.background = 'var(--panel3)';
-      if (connectBtn) connectBtn.style.display = '';
-      if (disconnectBtn) disconnectBtn.style.display = 'none';
+      // Between automatic attempts: DISCONNECT ends them
+      const retrying = !!message;
+      if (connectBtn) connectBtn.style.display = retrying ? 'none' : '';
+      if (disconnectBtn) disconnectBtn.style.display = retrying ? '' : 'none';
     }
   }
 
