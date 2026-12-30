@@ -104,7 +104,7 @@ SERVER_VERSION = "2.0.22"
 # visible without needing to transmit anything first) and at first FT8/FT4
 # TX encode below - the two used to be out of sync (only the TX-time print
 # existed despite the comment above claiming "printed at startup").
-BUILD_MARKER = "BUILD-2026-12-29-V2.0.22-REVIEW-3"
+BUILD_MARKER = "BUILD-2026-12-30-V2.0.22-AFC-1"
 
 # ── Update check ──────────────────────────────────────────────────────────────
 # HAMCTRL checks GitHub Releases for a newer version and shows the admin a

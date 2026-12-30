@@ -194,6 +194,7 @@ async function sendText(text, extra = {}) {
       _setActive(false);
       window.UI?.showToast('✗ CW: ' + (res.error || I18n.t('profile_error_fallback')), 'error');
     }
+    return !!res.ok;
     // Accepted: 'cw_done' clears the state (or the timer, see _setActive).
   } catch (e) {
     _setActive(false);
@@ -204,8 +205,7 @@ async function sendText(text, extra = {}) {
 async function sendCustom() {
   const inp = document.getElementById('cw-custom-input');
   if (!inp?.value.trim()) return;
-  await sendText(inp.value);
-  inp.value = '';
+  if (await sendText(inp.value)) inp.value = '';   // refused: the text stays
 }
 
 async function stopCW() {

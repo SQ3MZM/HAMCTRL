@@ -163,7 +163,6 @@ function cqOnly(on) {
   window.WSJTX.toggleCqOnly();
 }
 window.addEventListener('app:ready', () => {
-  window.WSJTX?.toggleCountryMode?.();          // country names, a flag alone is unreadable on some phones
   setInterval(tick, 500); render();
 });
 return { onMessage, onSend, sheet, cqOnly };

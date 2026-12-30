@@ -59,6 +59,11 @@ for baud, snr in ((31.25, -9), (62.5, -6), (125, -1)):
     ok(f"PSK{baud:g} at {snr} dB", cer(run(d.PskRx(48000, 1500, baud), noisy(a, snr)), P * 2) < 0.04)
 a = psk(P * 2, 1500, 31.25)
 ok("PSK31 tuned 5 Hz off", cer(run(d.PskRx(48000, 1505), noisy(a, 0)), P * 2) < 0.05)
+for baud, off in ((31.25, 9), (31.25, -16), (31.25, 25), (62.5, -40), (125, 80)):
+    q = psk(P * 3, 1500 + off, baud); r = d.PskRx(48000, 1500, baud); t = run(r, noisy(q, 5))
+    ok(f"PSK{baud:g} AFC finds a station {off:+} Hz away", P in t and abs(r.f - 1500 - off) < 2, (r.f, t))
+q = np.roll(psk(P * 2, 1560, 31.25), 40000); r = d.PskRx(48000, 1500); t = run(r, noisy(a + 3.0 * q[:len(a)], 5))
+ok("PSK AFC stays with the station beside a stronger one", abs(r.f - 1500) < 2 and P in t, (r.f, t))
 ok("PSK amplitude", abs(a).max() <= 32767 * .12 + 1)
 ok("PSK is narrow (99 % of power within 80 Hz)", (lambda s: s[int(1460 * len(a) / 48000):int(1540 * len(a) / 48000)].sum() / s.sum())(np.abs(np.fft.rfft(a.astype(float))) ** 2) > .99)
 

@@ -32,8 +32,10 @@ async function _loadWorkedCalls() {
     const r = await fetch('/api/qsolog/calls?mine=1', {
       headers: token ? {'Authorization': `Bearer ${token}`} : {}
     });
-    const d = await r.json();
+    if (!r.ok) return;            // keep what is known
+    const d = await r.json(), before = _workedCalls.size;
     _workedCalls = new Set((d.calls || []).map(q => _workedKey(q.call, q.band, q.mode)));
+    if (_workedCalls.size !== before) _renderDecodes();
   } catch(e) {}
 }
 setInterval(_loadWorkedCalls, 60000);
@@ -43,6 +45,19 @@ function _isWorkedHere(call) {
   if (!call) return false;
   const band = window.UI?.getBandName ? window.UI.getBandName(S.freq) : '';
   return _workedCalls.has(_workedKey(call, band, _decodeMode));
+}
+
+// The phone page has one list instead of two windows. There the messages of a
+// finished contact are marked as worked (and hidden by HIDE WORKED); while it
+// goes on, and when the station calls again afterwards, they stay as they are.
+const _doneAt = new Map();        // _workedKey -> when the contact was logged
+function _isFinished(d) {
+  if (!_doneAt.size || document.getElementById('wj-rx-freq-row')) return false;
+  const w = (d.message || '').toUpperCase().replace(/[<>]/g, '').trim().split(/\s+/);
+  const band = window.UI?.getBandName ? window.UI.getBandName(S.freq) : '';
+  const at = _doneAt.get(_workedKey(d.is_tx ? w[0] : _extractCall(w.join(' ')), band, _decodeMode));
+  if (!at) return false;
+  return d.is_tx || d._at <= at || w[0] !== (_myCall || '').toUpperCase() || /^(RR73|RRR|73)$/.test(w[w.length - 1]);
 }
 let _myGrid      = '';
 let _status      = { running: false, transmit: false, decoding: false };
@@ -150,9 +165,11 @@ function _isoToFlag(iso2) {
 function _countryForCall(call) {
   const c = (call || '').trim().toUpperCase();
   if (!c) return null;
-  const base = c.includes('/')
-      ? c.split('/').reduce((a, b) => (a.length <= b.length ? a : b))
-      : c;
+  // "/P", "/QRP", "/9" say nothing about the country, "EA8/DL1ABC" does
+  const parts = c.split('/').filter((p, i) => !i || !/^(\d|P|M|MM|AM|A|B|J|R|LH|PM|QRPP?)$/.test(p));
+  const base = parts.length > 1
+      ? parts.reduce((a, b) => (a.length <= b.length ? a : b))
+      : parts[0];
   for (let len = 3; len >= 1; len--) {
     const p = base.slice(0, len);
     if (_PREFIX_COUNTRY[p]) {
@@ -1171,6 +1188,7 @@ function _addDecode(d) {
   if (!d.is_tx) { _decodeCount++; _watchDxCall(d); }
   // Always add — isNew=false is replays from previous cycles (worth
   // showing too). On MSG_CLEAR, WSJT-X clears the table; we do the same in handleWS('wsjtx_clear')
+  d._at = Date.now();
   _decodes.push(d);
   if (_decodes.length > MAX_DECODES) _decodes.shift();
   // New activity unlocks the RX FREQUENCY panel after a manual "clear"
@@ -1243,12 +1261,13 @@ function _decodeRowHtml(d, idx) {
   // OUR OWN TRANSMISSION (is_tx): visually highlight with the wj-own-tx
   // class (a different color), so the user can tell what we TRANSMITTED
   // from what we RECEIVED. The ">>" prefix marks our own TX.
-  const cls = d.is_tx ? 'wj-own-tx' : _classify(d.message);
+  const done = _isFinished(d) && (d.is_tx || _involvesUs(d));
+  const cls = done ? 'wj-worked' : d.is_tx ? 'wj-own-tx' : _classify(d.message);
   const snr = d.snr>=0 ? '+'+d.snr : String(d.snr);
   const dt  = d.deltaTime>=0 ? '+'+(d.deltaTime||0).toFixed(1) : (d.deltaTime||0).toFixed(1);
   const grid= _extractGrid(d.message);
   const txMark = d.is_tx ? '<span class="wj-tx-mark" style="color:#ff6; font-weight:bold;">▶ TX</span> ' : '';
-  const txStyle = d.is_tx ? ' style="background:rgba(255,200,0,0.12); border-left:3px solid #fc0;"' : '';
+  const txStyle = d.is_tx && !done ? ' style="background:rgba(255,200,0,0.12); border-left:3px solid #fc0;"' : '';
   // Country ONLY for a CQ — the only moment it has practical relevance
   // (who we're looking for/calling), see the comment at _PREFIX_COUNTRY above.
   let country = '';
@@ -1307,7 +1326,7 @@ function _renderDecodes() {
   // RX Frequency. The phone page has no such panel, so it is kept here there.
   if (_hideWorked) {
     const rxPanel = !!document.getElementById('wj-rx-freq-row');
-    visible = visible.filter(d => !_isHidden(d.message) || (!rxPanel && _involvesUs(d)));
+    visible = visible.filter(d => !_isFinished(d) && (!_isHidden(d.message) || (!rxPanel && _involvesUs(d))));
   }
   if (!visible.length) {
     el.innerHTML = _cqOnly
@@ -1965,6 +1984,11 @@ async function _loadMiniLog() {
 function _onQsoLogged(msg) {
   const qso = msg.qso;
   if (!qso || qso.user_id !== window.CurrentUser?.id) return;
+  const key = _workedKey(qso.call, qso.band, qso.mode);
+  _workedCalls.add(key);
+  _doneAt.set(key, Date.now());
+  window.NewOnes?.add(qso.call, qso.band);
+  _renderDecodes();
   _miniLogEntries.unshift(qso);
   if (_miniLogEntries.length > MINI_LOG_MAX) _miniLogEntries.length = MINI_LOG_MAX;
   _renderMiniLog();

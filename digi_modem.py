@@ -296,6 +296,10 @@ class PskRx:
 
     def set_freq(self, f):
         self.f0 = self.f = float(f)
+        # The symbol-to-symbol phase is ambiguous beyond baud/4, so a signal
+        # further away is looked for in a wider band around f0 (see _seek).
+        self.wide = _Mixer(self.fs, self.f0, _hann(int(self.fs / self.baud / 3)), max(1, int(self.fs / (self.baud * self.OS))))
+        self.far, self.fresh, self.cand, self.stay = np.zeros(0, complex), 0, None, 0
         dec = self.fs / (self.baud * self.OS)
         self.dec = max(1, int(dec))
         n = int(self.fs / self.baud * 1.6)
@@ -307,9 +311,52 @@ class PskRx:
         self.prev = 0j
         self.bits, self.quality, self.q2 = "", 0.0, 0j
 
+    def _seek(self, x):
+        """Coarse AFC, up to one baud from f0: squaring removes the keying and
+        leaves a line at twice the carrier. Two estimates in a row must agree.
+        A station already tuned in is never left for a stronger neighbour."""
+        z = self.wide.feed(x)
+        self.far = np.concatenate([self.far, z])[-int(64 * self.sps):]
+        self.fresh += len(z)
+        if self.fresh < 16 * self.sps or len(self.far) < 48 * self.sps:
+            return
+        self.fresh = 0
+        if abs(self.f - self.f0) > self.baud:
+            return
+        n, fe = len(self.far), self.fs / self.dec
+        fr = np.fft.fftfreq(n, 1 / fe)
+        s = np.fft.fft(self.far)
+        e = np.abs(np.fft.fft(self.far * np.hanning(n))) ** 2
+
+        def centred(c, fr=fr):
+            """Is there a signal with its middle at c: alike on both sides?"""
+            d = (fr - c + self.f0) / self.baud
+            lo, up = e[(d > -.75) & (d < -.25)].sum(), e[(d > .25) & (d < .75)].sum()
+            return min(lo, up) > 0.25 * max(lo, up) and lo + up > 0.3 * e[np.abs(d) <= .25].sum()
+        s[np.abs(fr) > 2 * self.baud] = 0
+        fr = np.fft.fftfreq(4 * n, 1 / fe)
+        p = np.abs(np.fft.fft(np.fft.ifft(s) ** 2 * np.hanning(n), 4 * n)) ** 2
+        p[np.abs(fr) > 2 * self.baud] = 0
+        i = int(np.argmax(p))
+        c, last = self.f0 + fr[i] / 2, self.cand
+        # a station tuned in: also through its closing carrier and 5 s (PSK31) more
+        self.stay -= 1
+        if centred(self.f):
+            if self.quality > self.squelch:
+                self.stay = 10
+            self.cand = None
+            return
+        clear = p[i] > 25 * np.mean(p[np.abs(fr) <= 2 * self.baud]) and centred(c) and self.stay <= 0
+        self.cand = c if clear else None
+        if clear and last is not None and abs(c - last) < self.baud / 16 and abs(c - self.f) > self.baud / 6:
+            self.f, self.q2, self.quality, self.bits, self.cand = c, 0j, 0.0, "", None
+
     def feed(self, x):
+        x = np.asarray(x, np.float64)
+        if self.afc:
+            self._seek(x)
         self.mix.f = self.f
-        self.z = np.concatenate([self.z, self.mix.feed(np.asarray(x, np.float64))])
+        self.z = np.concatenate([self.z, self.mix.feed(x)])
         out = []
         while self.t + self.sps * 1.5 < len(self.z):
             # power profile over one symbol: maximum in the middle

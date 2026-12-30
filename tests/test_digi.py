@@ -278,5 +278,20 @@ async def main():
     b.rig = MagicMock(profile={"adv": dict(cp._IC7300_ADV)}, get_adv=AsyncMock(return_value=1))
     x = await adv("GET"); ok("IC-7300: AGC and TX delay as before", x[0] == 200 and len(x[1]["values"]) == 4, x)
 
-asyncio.run(main())
+async def afc():
+    """The found frequency reaches the markers and our own transmission."""
+    for mode, off in (("PSK125", 40), ("RTTY", 12), ("JTTY", 25)):
+        a = app(); a.d.set({"mode": mode, "f": 1500 + off, "baud": 75})
+        n = "CQ TEST DE SQ3MZM SQ3MZM TEST " * 3
+        await a.d.send("ws", "u1", n); await a.d.tx_task
+        s = b"".join(a.audio.out); a.d.set({"f": 1500}); a.d.open("ws"); await asyncio.sleep(0.1)
+        s += bytes(96000)
+        for i in range(0, len(s), 9600):
+            a.audio.q.put_nowait(s[i:i + 9600]); await asyncio.sleep(0.04)
+        await asyncio.sleep(0.6); a.d.close("ws")
+        got = [m["f"] for m in a.hub.m if m["type"] == "digi_state"]
+        ok(f"AFC {mode}: marker and transmit frequency follow", abs(a.d.cfg["f"] - 1500 - off) < 4 and a.d.tx_f() == a.d.cfg["f"] and got and got[-1] == a.d.cfg["f"], (a.d.cfg["f"], got))
+
+async def everything(): await asyncio.gather(main(), afc())
+asyncio.run(everything())
 print("ALL OK" if not bad else f"FAILED: {bad}"); sys.exit(bool(bad))

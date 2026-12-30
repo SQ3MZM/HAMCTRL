@@ -374,16 +374,16 @@ input, textarea { font-family: inherit; }
 .wj-decode-row.selected { background: rgba(var(--green-rgb),0.12); }
 .wj-decode-row.wj-cq { color: var(--green); }
 .wj-decode-row.wj-worked, .wj-decode-row.wj-73 { color: var(--dim); }
+.wj-decode-row.wj-worked { opacity: 0.6; }
+.wj-decode-row.wj-worked .wj-d-msg { text-decoration: line-through; }
 .wj-decode-row.wj-mycall { color: var(--text); background: #0f2a20; box-shadow: inset 3px 0 #4ade80; }
 .wj-decode-row.wj-own-tx { color: var(--amber); }
 .wj-d-time, .wj-d-dt, .wj-d-freq, .wj-d-grid, .wj-d-mode { display: none; }
 .wj-d-snr { width: 29px; flex: none; text-align: right; font-size: 13px; color: var(--dim); }
 .wj-own-tx .wj-d-snr { visibility: hidden; }
-.wj-d-msg { flex: 0 0 auto; max-width: 78%; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.wj-d-country {
-  flex: 1; min-width: 0; text-align: right; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
-  font-family: var(--ui); font-size: 12px; color: var(--dim);
-}
+.wj-d-msg { flex: 0 1 auto; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+/* flag; the name is in the "calls to me" window */
+.wj-d-country { display: flex; align-items: center; flex: none; margin-left: auto; white-space: nowrap; font-family: var(--ui); font-size: 22px; line-height: 1; }
 
 .m-dock { display: flex; gap: 8px; padding: 1px 0 8px; }
 .m-dock .m-btn { flex: 1; min-height: 50px; padding: 0 6px; font-size: 15px; }

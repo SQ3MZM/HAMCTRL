@@ -65,6 +65,7 @@ function setLock(m) {
   renderLock(); renderLockedControls();
   // Microphone in readiness while this phone holds the TRX.
   window.MobileAudio?.setWarm?.(iHaveLock());
+  if (!iHaveLock() && window.MobileAudio?.isMicActive?.()) window.MobileAudio.stopMicTx();
   keepAwake();
 }
 
@@ -123,6 +124,14 @@ function _drainToastQueue() {
 // on mobile instead of reaching the operator.
 window.UI = window.UI || {};
 window.UI.showToast = showToast;
+// Without the band wsjtx.js can't tell which stations are in the log already.
+window.UI.getBandName = hz => findBand(hz) || '';
+window.UI.radioBlockedToast = () => {
+  const who = S.lock.callsign || S.lock.username;
+  showToast(window.CurrentUser?.role === 'viewer' ? I18n.t('radio_blocked_viewer')
+    : S.lock.locked && who ? I18n.t('radio_blocked_busy').replace('{holder}', who) : I18n.t('m_need_radio_tune'), 'error');
+};
+window.VFO = { canControl };      // asked by the FT8 waterfall before a marker is moved
 
 // Same contract as desktop's UI.confirmModal (ui.js): a Promise-based
 // yes/no modal, needed so radiolock.js's RadioLock.forceRelease() (reused
@@ -234,6 +243,7 @@ function connect() {
     try { window.WSJTX?.handleWS?.(msg); } catch (err) { console.warn('[mobile] WSJTX.handleWS error:', err); }
     try { window.MobileFT8?.onMessage?.(msg); } catch (err) { console.warn('[mobile] MobileFT8 error:', err); }
     try { window.CW?.handleWS?.(msg); } catch (err) { console.warn('[mobile] CW.handleWS error:', err); }
+    try { window.CwSidetone?.handleWS?.(msg); } catch (err) { console.warn('[mobile] CwSidetone error:', err); }
     try { window.RotW?.handleWS?.(msg); } catch (err) { console.warn('[mobile] RotW.handleWS error:', err); }
     try { forwardToRadioFunctions(msg); } catch (err) { console.warn('[mobile] RadioFunctions forward error:', err); }
     // Relay buttons (relay_ui.js) reused verbatim from desktop - it already
@@ -416,6 +426,9 @@ function handleMessage(msg) {
       break;
     case 'webrtc_rx_error':
       window.MobileAudio?.onRxWebrtcError?.(msg);
+      break;
+    case 'config_update':        // bands or modes changed by the administrator
+      loadBandsConfig();
       break;
     case 'qso_logged':
       if (msg.qso && msg.qso.user_id === myUid()) loadLog();   // sent to everybody
@@ -644,6 +657,7 @@ async function loadBandsConfig() {
     S.enabledModes = dm.enabledModes || [];
     buildModeChips();
     buildBandChips();
+    window.WSJTX?.rerender?.();   // the bands are known now
   } catch (e) { console.warn('[mobile] loadBandsConfig error:', e); }
 }
 
@@ -1070,6 +1084,15 @@ function setMicDevice(id) {
   localStorage.setItem('ham_audio_micId', id || '');
 }
 
+// What the page wrote itself is not translated by I18n.apply()
+function switchLang() {
+  I18n.toggle();
+  updateConnUI(); renderLock(); renderPTT(); renderAudio(); renderLog();
+  updateRigDisconnectBadge();
+  window.OpPanel?.handleWS?.({});
+  window.WSJTX?.rerender?.();
+}
+
 function openSettings() {
   const modal = document.getElementById('m-settings-modal');
   if (!modal) return;
@@ -1149,7 +1172,7 @@ connect();
 
 window.Mobile = {
   toggleLock, step, vfoToggle, vfoSwap, vfoEqualize, toggleSplit,
-  toggleRxAudio, renderAudio, openSettings, closeSettings, setMicDevice,
+  toggleRxAudio, renderAudio, openSettings, closeSettings, setMicDevice, switchLang,
   openChat, closeChat,
   openFreqEdit, closeFreqEdit, saveFreqEdit,
   searchLog, openQso, saveQso, deleteQso,
