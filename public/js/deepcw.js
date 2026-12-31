@@ -139,6 +139,8 @@ function handleText(msg1, msg2) {
     return;
   }
 
+  // Follow the text only when the end is in view - not while reading back.
+  const atEnd = el.scrollHeight - el.scrollTop - el.clientHeight < 30;
   if (block) {
     _rxCount++;
     _setLog(`🎧 Dekodowanie… (odebrano ${_rxCount} fragm.)`);
@@ -152,15 +154,8 @@ function handleText(msg1, msg2) {
     }
     _liveLine.innerHTML = _colorize(block);
   }
-  // Cap at the last ~500 characters
-  if (el.textContent.length > 800) {
-    // Remove the first child until we're down to 600 characters
-    while (el.textContent.length > 600 && el.firstChild
-           && el.firstChild !== _liveLine) {
-      el.removeChild(el.firstChild);
-    }
-  }
-  el.scrollTop = el.scrollHeight;
+  while (el.childElementCount > 150) el.removeChild(el.firstChild);
+  if (atEnd) el.scrollTop = el.scrollHeight;
 }
 
 // ── Known-callsign database (for coloring) ────────────────────────────────────

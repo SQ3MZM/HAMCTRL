@@ -104,7 +104,7 @@ SERVER_VERSION = "2.0.22"
 # visible without needing to transmit anything first) and at first FT8/FT4
 # TX encode below - the two used to be out of sync (only the TX-time print
 # existed despite the comment above claiming "printed at startup").
-BUILD_MARKER = "BUILD-2026-12-30-V2.0.22-AFC-1"
+BUILD_MARKER = "BUILD-2026-12-30-V2.0.22-CW-1"
 
 # ── Update check ──────────────────────────────────────────────────────────────
 # HAMCTRL checks GitHub Releases for a newer version and shows the admin a
@@ -5695,7 +5695,7 @@ class App:
             try:
                 # Add calls from the operator's log (one-off, cheap)
                 deepcw_engine.add_known_calls(
-                    qso_db.worked_calls(uid, is_admin=is_admin_user))
+                    q["call"] for q in qso_db.worked_calls(uid, is_admin=is_admin_user))
             except Exception:
                 pass
             return 200, {"calls": sorted(deepcw_engine._known_calls)}

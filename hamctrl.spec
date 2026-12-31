@@ -117,7 +117,7 @@ hiddenimports = [
     "ft8_encoder", "ft8_rx_decoder", "ft8_rust_receiver",
     "ft4_encoder", "ft4_rx_decoder",
     # DeepCW (dekoder CW przez siec neuronowa - ONNX)
-    "deepcw_engine", "deepcw_model", "deepcw_lang",
+    "deepcw_engine", "deepcw_model", "deepcw_stitch",
     "onnxruntime", "onnxruntime.capi", "onnxruntime.capi._pybind_state",
     "demod", "demod_ft4", "sync", "sync_ft4", "ldpc_decode",
     "params", "params_ft4", "unpack", "waterfall",
